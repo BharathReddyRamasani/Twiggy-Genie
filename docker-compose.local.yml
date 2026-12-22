@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: twiggy-genie-pg
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "54322:5432"
+    volumes:
+      - ./scripts/local-pg-bootstrap.sql:/docker-entrypoint-initdb.d/00_bootstrap.sql:ro
+      - ./supabase/migrations/0001_init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./supabase/migrations/0002_rpc.sql:/docker-entrypoint-initdb.d/02_rpc.sql:ro
+      - ./supabase/migrations/0003_security_hardening.sql:/docker-entrypoint-initdb.d/03_security_hardening.sql:ro
+      - ./supabase/migrations/0004_policy_audit.sql:/docker-entrypoint-initdb.d/04_policy_audit.sql:ro
+      - ./supabase/migrations/0005_bonus_features.sql:/docker-entrypoint-initdb.d/05_bonus_features.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 15

@@ -1,0 +1,50 @@
+# Dependencies
+node_modules/
+
+# Build & typecheck outputs
+dist/
+build/
+.vite/
+.turbo/
+*.tsbuildinfo
+
+# Local working copies of source archives (never commit raw ZIP extracts)
+.work/
+*.zip
+
+# Environment & secrets (root and nested workspaces)
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+
+# Keys & certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Supabase CLI local state
+supabase/.branches/
+supabase/.temp/
+
+# Logs & temp files
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Test, coverage & local eval outputs
+coverage/
+playwright-report/
+test-results/
+evals/reports/*.local.*
+
+# Editors & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

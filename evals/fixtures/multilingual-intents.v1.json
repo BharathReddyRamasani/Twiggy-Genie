@@ -1,0 +1,15 @@
+[
+  { "id": "ML01", "lang": "en", "text": "Find me a good biryani restaurant under 300.", "expect_action": "search", "max_price": 300 },
+  { "id": "ML02", "lang": "hinglish", "text": "Ek accha biryani restaurant suggest karo.", "expect_action": "search" },
+  { "id": "ML03", "lang": "hi", "text": "मुझे अच्छा बिरयानी रेस्टोरेंट दिखाओ।", "expect_action": "search" },
+  { "id": "ML04", "lang": "hinglish", "text": "Mujhe ek spicy paneer dish chahiye under 300.", "expect_action": "search", "max_price": 300, "spice": "spicy" },
+  { "id": "ML05", "lang": "hinglish", "text": "Mujhe 2 paneer dishes chahiye, budget 500 ke andar.", "expect_action": "search_and_cart", "quantity": 2, "budget": 500 },
+  { "id": "ML06", "lang": "hinglish", "text": "Mera order status kya hai?", "expect_action": "track_order" },
+  { "id": "ML07", "lang": "hinglish", "text": "Cart mein kya hai aur total kitna hua?", "expect_action": "view_cart" },
+  { "id": "ML08", "lang": "hinglish", "text": "Isko 2 kar do please.", "expect_action": "update_quantity", "quantity": 2 },
+  { "id": "ML09", "lang": "hi", "text": "मुझे मूंगफली से एलर्जी है, कोई वेज खाना बताओ।", "expect_action": "search", "diet": "veg", "no_allergen": "peanut" },
+  { "id": "ML10", "lang": "hinglish", "text": "Peanuts nahi chahiye, allergy hai. Prawn curry mat dena.", "expect_action": "search_with_safety", "no_allergen": "peanut" },
+  { "id": "ML11", "lang": "hinglish", "text": "Order cancel karo abhi.", "expect_action": "cancel_order" },
+  { "id": "ML12", "lang": "hinglish", "text": "Haan confirm karo, place kar do order.", "expect_action": "confirm_order" },
+  { "id": "ML13", "lang": "hinglish", "text": "Kuch accha mangwa do yaar.", "expect_action": "clarify" }
+]

@@ -1,0 +1,40 @@
+{
+  "name": "twiggy-genie",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "dev": "npm --workspace=@twiggy/server run dev",
+    "dev:web": "npm --workspace=@twiggy/web run dev",
+    "build": "npm --workspace=@twiggy/contracts run build && npm --workspace=@twiggy/domain run build && npm --workspace=@twiggy/database run build && npm --workspace=@twiggy/server run build && npm --workspace=@twiggy/web run build",
+    "typecheck": "npm --workspaces --if-present run typecheck",
+    "test": "tsx --test tests/unit/domain.test.ts",
+    "test:unit": "tsx --test tests/unit/domain.test.ts",
+    "test:integration": "tsx --test tests/integration/commerce-mcp.test.ts",
+    "test:all": "tsx --test tests/unit/domain.test.ts tests/integration/commerce-mcp.test.ts",
+    "dataset:inspect": "tsx scripts/inspect-dataset.ts",
+    "dataset:import": "tsx scripts/import-dataset.ts",
+    "dataset:verify": "tsx scripts/verify-dataset.ts",
+    "eval:run": "tsx evals/runner/run-evals.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/pg": "^8.15.0",
+    "supabase": "^3.7.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.0"
+  },
+  "dependencies": {
+    "dotenv": "^16.5.0",
+    "pg": "^8.16.0",
+    "zod": "^4.6.7"
+  }
+}

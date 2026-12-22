@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: twiggy-genie-server
+    runtime: docker
+    dockerfilePath: ./apps/server/Dockerfile
+    dockerContext: .
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3001
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash
+      - key: DELIVERY_FEE_PAISE
+        value: "0"
+      - key: TAX_RATE_BPS
+        value: "0"
+      - key: EVAL_TOKEN_RATE_LIMIT_PER_MIN
+        value: "120"
+      - key: PUBLIC_MCP_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

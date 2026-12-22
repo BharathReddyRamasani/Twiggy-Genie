@@ -1,0 +1,62 @@
+@import "tailwindcss";
+
+/* Exact Twiggy Genie Design System tokens from Google Stitch export */
+@theme {
+  --color-deep-forest-green: #146B45;
+  --color-warm-ivory: #FAF8F3;
+  --color-fresh-lime: #A8CF65;
+  --color-on-fresh-lime: #131F00;
+  --color-warm-mango: #F5B83D;
+  --color-on-warm-mango: #271900;
+  --color-deep-charcoal: #1C2822;
+  --color-muted-gray-green: #718078;
+  --color-soft-neutral-border: #E6E9E3;
+  --color-primary-container: #E6F4EA;
+  --color-on-primary-container: #003921;
+  --color-secondary-container: #F9FFE6;
+  --color-on-secondary-container: #233600;
+  --color-tertiary-container: #FFEED8;
+  --color-on-tertiary-container: #422D00;
+  --color-surface-container-low: #F5F2EB;
+  --color-surface-container: #FFFFFF;
+  --color-surface-container-high: #EFECE4;
+  --color-outline: #54615A;
+  --color-outline-variant: #E6E9E3;
+  --color-success: #146B45;
+  --color-on-success: #FFFFFF;
+  --color-success-container: #E6F4EA;
+  --color-on-success-container: #003921;
+  --color-warning: #9C6F00;
+  --color-warning-container: #FFEED8;
+  --color-on-warning-container: #422D00;
+  --color-error: #BA1A1A;
+  --color-on-error: #FFFFFF;
+  --color-error-container: #FFDAD6;
+  --color-on-error-container: #410002;
+
+  --font-display: "Manrope", system-ui, sans-serif;
+  --font-headline: "Manrope", system-ui, sans-serif;
+  --font-title: "Manrope", system-ui, sans-serif;
+  --font-body: "Instrument Sans", system-ui, sans-serif;
+  --font-label: "Instrument Sans", system-ui, sans-serif;
+  --font-mono: "Spline Sans Mono", ui-monospace, monospace;
+}
+
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
