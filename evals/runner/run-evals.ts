@@ -578,7 +578,15 @@ async function main() {
   );
 }
 
-main().catch((err) => {
-  console.error('Eval runner failed:', err);
-  process.exit(1);
-});
+import { fileURLToPath } from 'node:url';
+
+const isDirectExecution =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error('Eval runner failed:', err);
+    process.exit(1);
+  });
+}

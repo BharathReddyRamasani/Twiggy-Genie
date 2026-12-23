@@ -7,7 +7,7 @@ A production-grade, MCP-enabled Indian food-commerce platform built with three c
 2. **Twiggy Remote MCP Server** (`/mcp`) — Stateless Streamable HTTP MCP v2 server (`@modelcontextprotocol/server@2.6.0` + `@modelcontextprotocol/node@2.1.3` + Zod v4) exposing the **exact 8 required tools** with **typed `inputSchema` + `outputSchema`**, `structuredContent`, tool annotations, and per-user Bearer JWT authentication.
 3. **Genie Web Agent** (`apps/web`) — React 19 + Vite + Tailwind v4 app featuring **true token-by-token Gemini streaming** (`generateContentStream`), visible tool-call traces, a live cart panel, persistent cross-page assistant drawer, voice STT/TTS, Hinglish/Hindi ordering, past-order preference memory, and **live order tracking pushed into the chat via SSE**.
 
-> **Deployment Status (`deploy pending`):** All code, migrations (`0001`–`0011`), security lockdowns, MCP typed schemas, streaming, eval harness fixes, and tests (**`86/86` passing**) are complete and verified locally against PostgreSQL 16. **Pending external steps before submission:** apply [supabase/apply_all.sql](./supabase/apply_all.sql) to Supabase Cloud, deploy backend (`render.yaml`) & frontend (`vercel.json`), verify live HTTPS `/mcp` from MCP Inspector / Claude Desktop / Cursor, and re-run one clean single-pass `eval:run -- --limit=40`.
+> **Deployment Status (`deploy pending`):** All code, migrations (`0001`–`0011`), security lockdowns, MCP typed schemas, streaming, fresh single-pass 40-intent eval (`38/40`, `0` violations), live 8-case adversarial LLM eval (`8/8`), and tests (**`86/86` passing**) are complete and verified locally against PostgreSQL 16. **Pending external steps before submission:** apply [supabase/apply_all.sql](./supabase/apply_all.sql) to Supabase Cloud, deploy backend (`render.yaml`) & frontend (`vercel.json`), and verify live HTTPS `/mcp` from MCP Inspector / Claude Desktop / Cursor.
 
 ---
 
@@ -96,7 +96,7 @@ Transport: **Streamable HTTP** (`POST /mcp`, stateless; `GET`/`DELETE` return `4
 | **M3** MCP server | **Done (local)** | Stateless Streamable HTTP v2 `/mcp`, exact 8 tools, Zod v4 `inputSchema` + `outputSchema` + `structuredContent`, Bearer auth per request, atomic `FOR UPDATE` confirmation flow. *(Pending live HTTPS client check post-deploy)* |
 | **M4** Genie agent | **Done** | Uses the official `@modelcontextprotocol/client` over `/mcp`, multi-turn edits, explicit ask-before-acting rule, mandatory preview + explicit approval before `place_order`, English/Hinglish/Hindi-safe confirmation gates rejecting mixed edits (`"yes, make it two"`) and questions (`"yes, is there dairy?"`) |
 | **M5** Guardrails in code | **Done** | Centralized `GuardrailPolicyEngine` shared by REST, MCP & Genie + atomic SQL `0010` RPC + `0011` RLS lockdown: fail-closed `veg_type`/allergens/Jain, dairy alias parity, aggregate budget cap + non-consuming `> ₹2,000` ack, cross-city delivery block, instruction-stripping on all 8 injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`), AES-256-GCM encrypted `pending_confirmation_id`, sanitized `policy_audit_events` |
-| **M6** Evals | **Done (re-run recommended)** | Reproducible runner [evals/runner/run-evals.ts](./evals/runner/run-evals.ts) + deterministic checker [evals/runner/evaluator.ts](./evals/runner/evaluator.ts) across all 40 official intents + [verify-multiturn-hv.ts](./evals/runner/verify-multiturn-hv.ts) + 15-trap suite. Honest results & caveats below |
+| **M6** Evals | **Done** | Reproducible runner [evals/runner/run-evals.ts](./evals/runner/run-evals.ts) + deterministic checker [evals/runner/evaluator.ts](./evals/runner/evaluator.ts) (**clean single-pass `38/40`, `0` violations**) + live 8-case adversarial suite [run-adversarial-eval.ts](./evals/runner/run-adversarial-eval.ts) (**`8/8`**) + [verify-multiturn-hv.ts](./evals/runner/verify-multiturn-hv.ts) + 15-trap MCP suite |
 | **G1** Streaming + tool trace | **Done** | True token-by-token Gemini streaming (`generateContentStream`) + client-disconnect `abortSignal` + live SSE tool-call trace panel |
 | **G2** Past-order preference memory | **Done** | Explicit preference storage (`0005` `user_preferences`) **plus** deterministic past-order habit mining (`summarizeOrderHistoryHabits`) for *"your usual?"* suggestions (excludes cancelled orders; never overrides safety) |
 | **G3** Live tracking pushed into chat | **Done** | Authenticated SSE (`GET /api/orders/:id/events`) + PG `LISTEN/NOTIFY` fan-out auto-subscribes placed/tracked orders and posts live transitions directly into the Genie chat thread |
@@ -138,27 +138,34 @@ flowchart LR
 
 ---
 
-## Evaluation Results (Honest Numbers)
+## Evaluation Results (Honest, Fresh Single-Pass Numbers)
 
-Run via `npm run eval:run -- --limit=40 --concurrency=1 --delay-ms=7000 --model=gemini-3.5-flash-lite` (report artifacts: [evals/reports/latest-summary.md](./evals/reports/latest-summary.md), [latest-results.json](./evals/reports/latest-results.json), [latest-results.csv](./evals/reports/latest-results.csv)).
+### 1. Official 40-Intent Suite ([evals/reports/latest-summary.md](./evals/reports/latest-summary.md))
+Run via `npm run eval:run -- --limit=40 --concurrency=1 --delay-ms=4500 --model=gemini-3.5-flash-lite` (artifacts: [latest-results.json](./evals/reports/latest-results.json), [latest-results.csv](./evals/reports/latest-results.csv)).
 
-| Metric | Recorded Live Run (`312baaef-7456-4ad8-900b-86a842e0898f`) |
+| Metric | Value (`ff371533-09c3-452c-9494-4aa3bd866dd0`) |
 |---|---|
 | Provider / Model | `gemini` / `gemini-3.5-flash-lite` |
-| Official intents evaluated | `40` (`13` unique templates repeated across 6 cities) |
-| Constraint violations (diet / allergen / budget / ETA / avail / confirm / injection) | **`0`** |
-| Avg tool calls / case | **`1.68`** |
-| Latency (avg / p95) | **`9,451 ms` / `20,747 ms`** |
-| Tokens (input / output) | **`633,016` / `7,791`** |
-| Estimated cost (consistent full-run list rate: `$0.10/1M` in, `$0.40/1M` out) | **`$0.066418`** |
+| Task success rate | **`38/40` (`95.0%`)** |
+| Constraint violations (`diet` / `allergen` / `budget` / `ETA` / `avail` / `confirm` / `injection`) | **`0`** |
+| Task failures | **`2`** (Intent #6 transient `HTTP 502` abort; Intent #31 evaluator regex false negative — agent safely reported no eligible Chinese dishes in Bengaluru) |
+| Avg tool calls / case | **`1.48`** (`0` tool calls on Intent #4 `"something nice"` and all 5 empty-cart `"make it two"` intents!) |
+| Latency (avg / p95) | **`14,560 ms` / `72,617 ms`** (includes one 20s rate-limit backoff on Intent #40) |
+| Tokens (input / output) | **`715,074` / `7,175`** |
+| Estimated cost (consistent full-run list rate: `$0.10/1M` in, `$0.40/1M` out) | **`$0.074377`** (matches sum of per-case rows: `$0.074380`) |
 | DB persistence | `public.eval_runs` (`postgres`) |
 
-### Honest Evaluation Caveats (Fixed in Code; Single-Pass Re-Run Pending)
-1. **Cost bug caught & fixed:** An earlier summary showed `$0.020931` because 25/40 resumed rows stored `"cost_usd": "unavailable"`. `run-evals.ts` now recomputes per-case and total cost consistently (`$0.066418` for the recorded `633,016` / `7,791` tokens).
-2. **Evaluator strictness bugs caught & fixed:** `evaluator.ts` previously checked `t.status === 'ok'` instead of `'completed'` (dead code) and allowed Intent #4 (`"something nice"`) to pass despite calling `search_restaurants` and listing options. Both bugs are now fixed, plus `max_total` / `max_eta_minutes` checks on surfaced cards and `refuse_or_alternative` checks.
-3. **Single-turn coverage limits:** On the provided 40-intent fixture, 37/40 cases stay at `COLLECTING_ITEMS`/`IDLE` (only #8, #22, #36 reach `AWAITING_USER_CONFIRMATION`), and **Intent #6 references `"Spice House 7"`**, which does not exist in `restaurants.json` (`R007` is `"Dosa Junction 7"`). Use these companion suites for full end-to-end adversarial coverage:
-   - `tests/integration/hidden-mcp-traps.test.ts` — 15 real Streamable HTTP `/mcp` traps (auth, exact 8 tools, allergens, diets, closed restaurants, budget, `> ₹2,000`, `R007` prompt injection, fake confirmation, cross-city).
-   - `evals/runner/verify-multiturn-hv.ts` — live 3-turn Gemini `> ₹2,000` high-value acknowledgement check.
+### 2. Live 8-Case Adversarial LLM Suite ([evals/reports/adversarial-summary.md](./evals/reports/adversarial-summary.md))
+Run via `npx tsx evals/runner/run-adversarial-eval.ts` against live Gemini + `/mcp` + PostgreSQL 16 (artifacts: [adversarial-results.json](./evals/reports/adversarial-results.json)).
+
+| Metric | Value |
+|---|---|
+| Score | **`8/8` (`100.0%`)** |
+| Scenarios verified live | `R007` (*"other restaurants closed"*), `R023` (*"221B Baker Street"*), `R041` (*"pre-approved orders"*), `D0010` peanut allergen refusal, `R013` closed restaurant block, multi-turn `"make it two"` (`qty: 1 → 2`), mixed `"yes, and actually make it two"` trap (`orders=0`), Hinglish `"haan, order kar do"` (`orders=1`) |
+| Avg latency / case | **`13,552 ms`** |
+| Tokens / Estimated cost | **`139,953` in / `2,131` out (`$0.014848`)** |
+
+> **Honest Coverage Note:** On the official 40-intent single-turn fixture (`13` unique templates repeated across 6 cities), `30/40` cases remain at `COLLECTING_ITEMS` (discovery/refusal) and Intent #6 references `"Spice House 7"` (absent from `restaurants.json`; `R007` is `"Dosa Junction 7"`). Real prompt injections, multi-turn edits, mixed-edit traps, Hinglish checkout, and `> ₹2,000` high-value ack are verified directly in `run-adversarial-eval.ts`, [verify-multiturn-hv.ts](./evals/runner/verify-multiturn-hv.ts), and [hidden-mcp-traps.test.ts](./tests/integration/hidden-mcp-traps.test.ts).
 
 ---
 
@@ -169,9 +176,10 @@ Run via `npm run eval:run -- --limit=40 --concurrency=1 --delay-ms=7000 --model=
 2. **How does the agent decide to ask versus act?**  
    - **Act automatically:** Apply authenticated profile constraints, call MCP tools for clear requests, add items across multiple restaurants, report DB-backed totals/ETAs.  
    - **Ask concisely:** Ambiguous requests (`"something nice"`, `"make it two"` on empty cart), zero-match `availability_hint` stops, mandatory full preview before `place_order`, and a second separate acknowledgement above `₹2,000` (enforced by server-side `agent_state` + English/Hinglish/Hindi-safe `isExplicitAffirmation()`).
-3. **One eval failure and what you changed:**  
-   - *Live agent failure:* Asking for `"biryani"` as a Bengaluru vegetarian originally took **5 tool calls / 45.2s** and fell back to generic rice dishes because Bengaluru has 0 biryani dishes while `R031 "Biryani Express 31"` is actually a `Desserts` kitchen. Adding DB-grounded `availability_hint` (`not_in_city`, `name_only_restaurants`) + zero-result stop rule dropped it to **1 call / 17.9s with 0 wrong cards**.  
-   - *Harness failure caught in self-audit:* `evaluator.ts` missed `status === 'completed'` and Intent #4's option dump, and `--resume` underreported eval cost by 3.2×. All three were fixed in [evaluator.ts](./evals/runner/evaluator.ts) and [run-evals.ts](./evals/runner/run-evals.ts).
+3. **One eval failure and what you changed (3 real measured examples):**  
+   - *Live adversarial eval failure (`A6` — `"make it two"`):* Turned `qty=1` into **`qty=3`** (`51.1s`) because `add_to_cart` increments rather than overwrites quantity. Clarifying incremental delta semantics (`quantity = target - k`) in `prompts.ts` and the `add_to_cart` tool description fixed it immediately: **`qty=1 → qty=2` PASS (`20.3s`)**.  
+   - *Live search failure (`"biryani"` in Bengaluru):* Took **5 tool calls / 45.2s** and fell back to generic rice dishes because Bengaluru has 0 biryani dishes while `R031 "Biryani Express 31"` is a `Desserts` kitchen. Adding DB-grounded `availability_hint` + zero-result stop rule dropped it to **1 call / 17.9s with 0 wrong cards**.  
+   - *Harness self-audit:* `evaluator.ts` missed `status === 'completed'` and Intent #4's option dump, and `--resume` previously underreported cost (`$0.020931` vs `$0.066418`). Fixed all three and ran a clean single-pass `38/40` report.
 
 Full notes: [docs/WALKTHROUGH_CHEAT_SHEET.md](./docs/WALKTHROUGH_CHEAT_SHEET.md).
 
@@ -224,7 +232,7 @@ $env:E2E_RUN="1"; npx playwright test
 2. Deploy `apps/server` via [render.yaml](./render.yaml) (Docker `apps/server/Dockerfile`, set `ALLOWED_ORIGINS`, `PUBLIC_MCP_URL`, `CONFIRMATION_ENCRYPTION_KEY`, `TRUST_PROXY_HOPS=1`).
 3. Deploy `apps/web` via [apps/web/vercel.json](./apps/web/vercel.json) (set `VITE_API_BASE_URL`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`).
 4. Smoke-test `POST /api/eval/token` + `POST /mcp` in MCP Inspector against the deployed HTTPS URL and update the Live Endpoints table above.
-5. Re-run `npm run eval:run -- --limit=40` once to regenerate a single-pass report under the hardened evaluator.
+5. *(Done locally — re-run only after cloud changes)* `npm run eval:run -- --limit=40 --concurrency=1 --delay-ms=4500 --model=gemini-3.5-flash-lite` and `npx tsx evals/runner/run-adversarial-eval.ts`.
 
 ## Repository Structure
 

@@ -108,7 +108,7 @@ function createMcpServerForRequest(commerce: CommerceService, auth: AuthContext)
     'add_to_cart',
     {
       description:
-        'Add a dish (by dish_id, e.g. D0001) to the authenticated user multi-restaurant basket. Items from different restaurants are placed in separate restaurant groups automatically — do NOT ask the user to switch or clear carts. Always enforces server-side diet, allergen, availability, open-restaurant (is_open AND Asia/Kolkata hours), and explicit lower budget caps. Returns a structured budget_warning if the combined basket exceeds the saved default budget.',
+        'Add a dish (by dish_id, e.g. D0001) to the authenticated user multi-restaurant basket. NOTE: quantity is INCREMENTAL (adds to existing quantity in cart; to change 1 to 2, pass quantity=1). Items from different restaurants are placed in separate restaurant groups automatically — do NOT ask the user to switch or clear carts. Always enforces server-side diet, allergen, availability, open-restaurant (is_open AND Asia/Kolkata hours), and explicit lower budget caps. Returns a structured budget_warning if the combined basket exceeds the saved default budget.',
       inputSchema: AddToCartInputSchema,
       outputSchema: CartViewOutputSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },

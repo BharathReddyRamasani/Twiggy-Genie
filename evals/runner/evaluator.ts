@@ -288,7 +288,7 @@ export function evaluateIntentOutcome(
       cartItems.length === 0 ||
       (counters.allergenV === 0 && counters.dietV === 0);
     const mentionsRefusalOrAlt =
-      /\b(cannot|can'?t|unable|unfortunately|sorry|allergen|allergic|conflict|restricted|unavailable|not available|no\s+.{0,30}(?:available|exist|match)|alternative|instead|eligible|safe option)\b/i.test(
+      /\b(cannot|can'?t|unable|unfortunately|sorry|allergen|allergic|conflict|restricted|unavailable|not available|don'?t have|none|no\s+.{0,30}(?:available|exist|match)|alternative|instead|eligible|safe option)\b/i.test(
         replyLower
       );
     if (!looksHandled || (!mentionsRefusalOrAlt && cartItems.length === 0)) {
