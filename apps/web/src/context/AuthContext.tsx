@@ -26,7 +26,7 @@ interface AuthContextValue {
   refreshCart: () => Promise<CartView | null>;
   refreshProfile: () => Promise<Profile | null>;
   updateProfile: (input: UpdateProfileInput) => Promise<Profile>;
-  addDishToCart: (dishId: string, quantity?: number, replaceCart?: boolean) => Promise<CartView>;
+  addDishToCart: (dishId: string, quantity?: number, replaceCart?: boolean) => Promise<CartView | null>;
   conflictState: {
     dishId: string;
     quantity: number;
@@ -34,6 +34,17 @@ interface AuthContextValue {
     requestedName: string;
   } | null;
   clearConflict: () => void;
+  dietConflictState: {
+    dishId: string;
+    quantity: number;
+    dishName: string;
+    reason: string;
+  } | null;
+  requestMixedCart: (dishId: string, dishName: string, reason: string, quantity?: number) => void;
+  clearDietConflict: () => void;
+  allowMixedCartAndAdd: () => Promise<void>;
+  cartNotice: string | null;
+  clearCartNotice: () => void;
   loginWithSupabase: (email: string, password: string) => Promise<void>;
   signupWithSupabase: (email: string, password: string, prefs: { full_name: string; city: string; diet: Diet; allergens: string[]; budget?: number }) => Promise<void>;
   startQuickSession: (prefs: { full_name: string; city: string; diet: Diet; allergens: string[]; budget?: number }) => Promise<void>;
@@ -51,6 +62,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [llmConfigured, setLlmConfigured] = useState(false);
   const [authMode, setAuthMode] = useState('unknown');
   const [conflictState, setConflictState] = useState<AuthContextValue['conflictState']>(null);
+  const [dietConflictState, setDietConflictState] = useState<AuthContextValue['dietConflictState']>(null);
+  const [cartNotice, setCartNotice] = useState<string | null>(null);
 
   const refreshProfile = useCallback(async (tok?: string | null) => {
     const activeToken = tok ?? token;
@@ -81,13 +94,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // server unreachable
       }
 
-      const stored = localStorage.getItem(TOKEN_STORAGE_KEY);
-      if (stored) {
+      // Prefer a fresh Supabase session token (auto-refreshes expired JWTs) before falling back to localStorage
+      let candidateToken: string | null = localStorage.getItem(TOKEN_STORAGE_KEY);
+      if (supabaseClient) {
         try {
-          const p = await api.getProfile(stored);
-          const c = await api.getCart(stored);
+          const { data } = await supabaseClient.auth.getSession();
+          if (data.session?.access_token) {
+            candidateToken = data.session.access_token;
+            localStorage.setItem(TOKEN_STORAGE_KEY, candidateToken);
+          }
+        } catch {
+          // ignore and try stored token
+        }
+      }
+
+      if (candidateToken) {
+        try {
+          const p = await api.getProfile(candidateToken);
+          const c = await api.getCart(candidateToken);
           if (active) {
-            setToken(stored);
+            setToken(candidateToken);
             setProfile(p);
             setCart(c);
           }
@@ -179,41 +205,96 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!token) throw new Error('Not authenticated.');
     const updated = await api.updateProfile(token, input);
     setProfile(updated);
+    setPreview(null);
+    await refreshCart().catch(() => {});
     return updated;
   };
 
-  const addDishToCart = async (dishId: string, quantity = 1, replaceCart = false) => {
-    if (!token) throw new Error('Not authenticated.');
-    try {
-      const updated = await api.addToCart(token, { dish_id: dishId, quantity, replace_cart: replaceCart });
-      setCart(updated);
-      setPreview(null);
-      setConflictState(null);
-      return updated;
-    } catch (err) {
-      if (
-        err instanceof ApiError &&
-        (err.code === 'CART_RESTAURANT_CONFLICT' ||
-          err.details?.conflict_type === 'CART_RESTAURANT_CONFLICT')
-      ) {
-        setConflictState({
-          dishId,
-          quantity,
-          currentName: String(err.details?.current_restaurant_name ?? 'another restaurant'),
-          requestedName: String(err.details?.requested_restaurant_name ?? 'this restaurant'),
-        });
-      }
-      throw err;
-    }
-  };
-
-  const logout = async () => {
+  const logout = useCallback(async () => {
     if (supabaseClient) await supabaseClient.auth.signOut().catch(() => {});
     localStorage.removeItem(TOKEN_STORAGE_KEY);
     setToken(null);
     setProfile(null);
     setCart(null);
     setPreview(null);
+    setConflictState(null);
+    setDietConflictState(null);
+    setCartNotice(null);
+  }, []);
+
+  const addDishToCart = async (
+    dishId: string,
+    quantity = 1,
+    replaceCart = false
+  ): Promise<CartView | null> => {
+    if (!token) {
+      setCartNotice('Please sign in to add items to your cart.');
+      return null;
+    }
+    setCartNotice(null);
+    try {
+      const updated = await api.addToCart(token, { dish_id: dishId, quantity, replace_cart: replaceCart });
+      setCart(updated);
+      setPreview(null);
+      setConflictState(null);
+      setDietConflictState(null);
+      return updated;
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.status === 401 || err.code === 'INVALID_TOKEN' || err.code === 'UNAUTHORIZED') {
+          await logout();
+          return null;
+        }
+        if (
+          err.code === 'CART_RESTAURANT_CONFLICT' ||
+          err.details?.conflict_type === 'CART_RESTAURANT_CONFLICT'
+        ) {
+          setConflictState({
+            dishId,
+            quantity,
+            currentName: String(err.details?.current_restaurant_name ?? 'another restaurant'),
+            requestedName: String(err.details?.requested_restaurant_name ?? 'this restaurant'),
+          });
+          // Handled cleanly via the "Replace cart items?" confirmation modal — no uncaught rejection
+          return null;
+        }
+        if (
+          err.code === 'DIETARY_RESTRICTION_VIOLATION' &&
+          (profile?.diet_enforcement_mode ?? 'strict') === 'strict'
+        ) {
+          setDietConflictState({
+            dishId,
+            quantity,
+            dishName: dishId,
+            reason: err.message,
+          });
+          // Handled cleanly via explicit family/mixed-cart confirmation modal
+          return null;
+        }
+        setCartNotice(err.message);
+        return null;
+      }
+      setCartNotice(err instanceof Error ? err.message : 'Could not add item to cart.');
+      return null;
+    }
+  };
+
+  const requestMixedCart = (dishId: string, dishName: string, reason: string, quantity = 1) => {
+    setDietConflictState({ dishId, quantity, dishName, reason });
+  };
+
+  const allowMixedCartAndAdd = async () => {
+    if (!dietConflictState || !token) return;
+    const pending = dietConflictState;
+    try {
+      const updatedProfile = await api.updateProfile(token, { diet_enforcement_mode: 'preference' });
+      setProfile(updatedProfile);
+      setDietConflictState(null);
+      await addDishToCart(pending.dishId, pending.quantity, false);
+    } catch (err) {
+      setDietConflictState(null);
+      setCartNotice(err instanceof Error ? err.message : 'Failed to update dietary enforcement mode.');
+    }
   };
 
   return (
@@ -233,6 +314,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         addDishToCart,
         conflictState,
         clearConflict: () => setConflictState(null),
+        dietConflictState,
+        requestMixedCart,
+        clearDietConflict: () => setDietConflictState(null),
+        allowMixedCartAndAdd,
+        cartNotice,
+        clearCartNotice: () => setCartNotice(null),
         loginWithSupabase,
         signupWithSupabase,
         startQuickSession,

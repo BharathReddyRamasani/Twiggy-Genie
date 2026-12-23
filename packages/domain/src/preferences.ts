@@ -167,3 +167,69 @@ export function formatCompactPreferenceContext(
   if (active.length === 0) return '';
   return `\nSAVED USER PREFERENCES (lower priority than allergens, profile diet, and current turn instructions): ${active.join('; ')}.`;
 }
+
+export interface PastOrderHabitSummary {
+  total_orders: number;
+  favorite_restaurants: Array<{ restaurant_id: string; restaurant_name: string; order_count: number }>;
+  frequent_dishes: Array<{ dish_id: string; dish_name: string; restaurant_name: string; total_quantity: number }>;
+}
+
+/**
+ * Deterministic G2 preference memory mined from past non-cancelled orders.
+ * Never overrides current safety restrictions (allergens/diet/hours/prices).
+ */
+export function summarizeOrderHistoryHabits(
+  orders: ReadonlyArray<{
+    status: string;
+    restaurant_id: string;
+    restaurant_name_snapshot: string;
+    items: ReadonlyArray<{ dish_id: string; dish_name_snapshot: string; quantity: number }>;
+  }>
+): PastOrderHabitSummary {
+  const valid = orders.filter((o) => o.status !== 'CANCELLED');
+  const restMap = new Map<string, { restaurant_id: string; restaurant_name: string; order_count: number }>();
+  const dishMap = new Map<string, { dish_id: string; dish_name: string; restaurant_name: string; total_quantity: number }>();
+
+  for (const o of valid) {
+    const r = restMap.get(o.restaurant_id) ?? {
+      restaurant_id: o.restaurant_id,
+      restaurant_name: o.restaurant_name_snapshot,
+      order_count: 0,
+    };
+    r.order_count += 1;
+    restMap.set(o.restaurant_id, r);
+
+    for (const it of o.items) {
+      const key = `${o.restaurant_id}:${it.dish_id}`;
+      const d = dishMap.get(key) ?? {
+        dish_id: it.dish_id,
+        dish_name: it.dish_name_snapshot,
+        restaurant_name: o.restaurant_name_snapshot,
+        total_quantity: 0,
+      };
+      d.total_quantity += it.quantity;
+      dishMap.set(key, d);
+    }
+  }
+
+  return {
+    total_orders: valid.length,
+    favorite_restaurants: Array.from(restMap.values())
+      .sort((a, b) => b.order_count - a.order_count || a.restaurant_name.localeCompare(b.restaurant_name))
+      .slice(0, 3),
+    frequent_dishes: Array.from(dishMap.values())
+      .sort((a, b) => b.total_quantity - a.total_quantity || a.dish_name.localeCompare(b.dish_name))
+      .slice(0, 4),
+  };
+}
+
+export function formatPastOrderHabitContext(summary: PastOrderHabitSummary): string {
+  if (summary.total_orders === 0) return '';
+  const rests = summary.favorite_restaurants
+    .map((r) => `${r.restaurant_name} (${r.restaurant_id}, ${r.order_count}x)`)
+    .join(', ');
+  const dishes = summary.frequent_dishes
+    .map((d) => `${d.dish_name} [${d.dish_id}] from ${d.restaurant_name} (x${d.total_quantity})`)
+    .join(', ');
+  return `\nPAST ORDER HISTORY (for "your usual?" suggestions ONLY — re-check live availability, hours, price, diet, and allergens before ordering): total_orders=${summary.total_orders}${rests ? `; favorites=[${rests}]` : ''}${dishes ? `; frequent_dishes=[${dishes}]` : ''}.`;
+}

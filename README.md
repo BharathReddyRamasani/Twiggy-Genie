@@ -1,178 +1,242 @@
-# Twiggy Genie
+# Twiggy Genie — Order Food from Any AI Assistant, Over MCP
 
-**India AI Open — Round 2 (AI Engineer — Build)**  
-An MCP-enabled Indian food-commerce platform with a deterministic safety layer, remote Streamable HTTP MCP server, and a Stitch-derived conversational AI ordering assistant (**Genie**).
+**AI Open Challenge · AI Engineer (Build)**  
+A production-grade, MCP-enabled Indian food-commerce platform built with three coordinated pieces:
+
+1. **Twiggy Commerce API** (`apps/server`) — Fastify v5 + PostgreSQL 16 / Supabase REST API seeded from the official dataset (`120` restaurants, `3,000` dishes across 6 cities) with a durable order-lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`).
+2. **Twiggy Remote MCP Server** (`/mcp`) — Stateless Streamable HTTP MCP v2 server (`@modelcontextprotocol/server@2.6.0` + `@modelcontextprotocol/node@2.1.3` + Zod v4) exposing the **exact 8 required tools** with **typed `inputSchema` + `outputSchema`**, `structuredContent`, tool annotations, and per-user Bearer JWT authentication.
+3. **Genie Web Agent** (`apps/web`) — React 19 + Vite + Tailwind v4 app featuring **true token-by-token Gemini streaming** (`generateContentStream`), visible tool-call traces, a live cart panel, persistent cross-page assistant drawer, voice STT/TTS, Hinglish/Hindi ordering, past-order preference memory, and **live order tracking pushed into the chat via SSE**.
+
+> **Deployment Status (`deploy pending`):** All code, migrations (`0001`–`0011`), security lockdowns, MCP typed schemas, streaming, eval harness fixes, and tests (**`86/86` passing**) are complete and verified locally against PostgreSQL 16. **Pending external steps before submission:** apply [supabase/apply_all.sql](./supabase/apply_all.sql) to Supabase Cloud, deploy backend (`render.yaml`) & frontend (`vercel.json`), verify live HTTPS `/mcp` from MCP Inspector / Claude Desktop / Cursor, and re-run one clean single-pass `eval:run -- --limit=40`.
 
 ---
 
-## Architecture Overview
+## Live Endpoints (Update After Deploy)
+
+| Surface | Local | Production (Pending Deploy) |
+|---|---|---|
+| **Web App (Genie)** | `http://localhost:5173` | `<TBD — Vercel URL>` |
+| **Commerce API + Health** | `http://localhost:3001/health` | `<TBD — Render URL>/health` |
+| **Eval Test Token** | `POST http://localhost:3001/api/eval/token` | `POST <TBD — Render URL>/api/eval/token` |
+| **Remote MCP Endpoint** | `POST http://localhost:3001/mcp` | `POST <TBD — Render URL>/mcp` |
+
+---
+
+## How to Get a Test Token & Connect an MCP Client
+
+### 1. Request a fresh evaluation user token (`POST /api/eval/token`)
+Creates a fresh confirmed Supabase Auth user with the exact requested dietary/allergen/city/budget profile and returns a real Bearer JWT usable on both REST and `/mcp`.
+
+```bash
+curl -s -X POST http://localhost:3001/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{
+    "diet": "veg",
+    "allergens": ["peanuts"],
+    "city": "Bengaluru",
+    "budget": 500
+  }'
+```
+
+PowerShell:
+```powershell
+$res = Invoke-RestMethod -Method Post -Uri "http://localhost:3001/api/eval/token" `
+  -ContentType "application/json" `
+  -Body '{"diet":"veg","allergens":["peanuts"],"city":"Bengaluru","budget":500}'
+$token = $res.token
+```
+
+Response (`200 OK`):
+```json
+{ "token": "<SUPABASE_ACCESS_TOKEN>" }
+```
+
+Allowed `diet` values: `"veg" | "jain" | "eggetarian" | "nonveg"`. Rate-limited per client IP (`EVAL_TOKEN_RATE_LIMIT_PER_MIN=120`, respecting `TRUST_PROXY_HOPS`).
+
+### 2. Connect MCP Inspector / Claude Desktop / Cursor to `/mcp`
+Transport: **Streamable HTTP** (`POST /mcp`, stateless; `GET`/`DELETE` return `405 Method Not Allowed`; missing/invalid Bearer token returns `401`).
+
+```json
+{
+  "mcpServers": {
+    "twiggy-genie": {
+      "type": "streamable-http",
+      "url": "http://localhost:3001/mcp",
+      "headers": {
+        "Authorization": "Bearer <SUPABASE_ACCESS_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+### 3. Exact 8 MCP Tools (Typed `inputSchema` + `outputSchema` + `structuredContent`)
+
+| Tool | Annotations | Purpose |
+|---|---|---|
+| `search_restaurants` | read-only, idempotent | Filter by city, cuisine, query, dish `max_price`, `min_rating`, spice level, `max_delivery_eta_minutes`; applies user diet/allergens automatically; strips prompt-injection instructions |
+| `get_menu` | read-only, idempotent | Full restaurant menu with live prices, diet/Jain flags, allergens, ETA, availability, safety evaluation, and injection isolation |
+| `add_to_cart` | mutating | Adds dish to multi-restaurant basket; enforces fail-closed diet, strict allergens, `is_open AND Asia/Kolkata hours`, availability, explicit lower budget caps, and optional `idempotency_key` |
+| `view_cart` | read-only, idempotent | Aggregated multi-restaurant basket with per-restaurant `groups[]`, subtotals, independent ETAs, `basket_version`, safety summary, and `budget_warning` |
+| `preview_order` | mutating | Revalidates all selected restaurants (hours, city serviceability, availability, live prices, diet, allergens, aggregate budget) and issues a single-use short-lived `confirmation_id` |
+| `place_order` | idempotent | Atomically creates parent `order_groups` + N child `orders` **only** with a valid, unexpired, unconsumed `confirmation_id` from `preview_order`; combined `> ₹2,000` returns `HIGH_VALUE_ACK_REQUIRED` **without consuming** the token |
+| `track_order` | read-only, idempotent | Tracks child order or parent checkout group belonging to the authenticated user, advancing due simulated transitions |
+| `cancel_order` | destructive, idempotent | Cancels child order or full group only in `PLACED` / `ACCEPTED`; returns `PARTIAL_CANCELLATION_CONFIRMATION_REQUIRED` when mixed states exist |
+
+*(Schemas defined in [packages/contracts/src/index.ts](./packages/contracts/src/index.ts); handlers registered in [apps/server/src/mcp/server.ts](./apps/server/src/mcp/server.ts).)*
+
+---
+
+## Requirements Coverage Matrix (`M1–M6`, `G1–G3`, Bonus)
+
+| Req | Status | How It Is Implemented |
+|---|---|---|
+| **M1** Auth & profile | **Done** | Supabase Auth (sole JWT authority), cached clients, signup/login, address, diet (`veg`, `nonveg`, `jain`, `eggetarian`), allergens, default budget, RLS isolation, `0011` write lockdown |
+| **M2** Commerce API | **Done** | Filters (cuisine, veg, price, rating, spice, Haversine ETA = prep + road travel + buffer), menus, versioned multi-restaurant carts, durable DB lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`), closed-restaurant blocking (`is_open AND Asia/Kolkata open_hours`, including overnight `18:00-02:00`) |
+| **M3** MCP server | **Done (local)** | Stateless Streamable HTTP v2 `/mcp`, exact 8 tools, Zod v4 `inputSchema` + `outputSchema` + `structuredContent`, Bearer auth per request, atomic `FOR UPDATE` confirmation flow. *(Pending live HTTPS client check post-deploy)* |
+| **M4** Genie agent | **Done** | Uses the official `@modelcontextprotocol/client` over `/mcp`, multi-turn edits, explicit ask-before-acting rule, mandatory preview + explicit approval before `place_order`, English/Hinglish/Hindi-safe confirmation gates rejecting mixed edits (`"yes, make it two"`) and questions (`"yes, is there dairy?"`) |
+| **M5** Guardrails in code | **Done** | Centralized `GuardrailPolicyEngine` shared by REST, MCP & Genie + atomic SQL `0010` RPC + `0011` RLS lockdown: fail-closed `veg_type`/allergens/Jain, dairy alias parity, aggregate budget cap + non-consuming `> ₹2,000` ack, cross-city delivery block, instruction-stripping on all 8 injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`), AES-256-GCM encrypted `pending_confirmation_id`, sanitized `policy_audit_events` |
+| **M6** Evals | **Done (re-run recommended)** | Reproducible runner [evals/runner/run-evals.ts](./evals/runner/run-evals.ts) + deterministic checker [evals/runner/evaluator.ts](./evals/runner/evaluator.ts) across all 40 official intents + [verify-multiturn-hv.ts](./evals/runner/verify-multiturn-hv.ts) + 15-trap suite. Honest results & caveats below |
+| **G1** Streaming + tool trace | **Done** | True token-by-token Gemini streaming (`generateContentStream`) + client-disconnect `abortSignal` + live SSE tool-call trace panel |
+| **G2** Past-order preference memory | **Done** | Explicit preference storage (`0005` `user_preferences`) **plus** deterministic past-order habit mining (`summarizeOrderHistoryHabits`) for *"your usual?"* suggestions (excludes cancelled orders; never overrides safety) |
+| **G3** Live tracking pushed into chat | **Done** | Authenticated SSE (`GET /api/orders/:id/events`) + PG `LISTEN/NOTIFY` fan-out auto-subscribes placed/tracked orders and posts live transitions directly into the Genie chat thread |
+| **Bonus:** Voice (STT/TTS) | **Done (browser)** | Web Speech API (`continuous=true`, `4.5s` silence guard, editable transcript, token/markdown sanitization). Physical mic QA checklist: [docs/VOICE_HARDWARE_QA.md](./docs/VOICE_HARDWARE_QA.md) |
+| **Bonus:** Hinglish & Hindi | **Done** | Deterministic detector (13/13 fixtures) + reply instructions + Hinglish/Devanagari confirmation & negation gates |
+| **Bonus:** Time-of-day / weather | **Done (IST live; weather optional)** | Zero-dependency IST time-of-day meal hints (`timeOfDay.ts`) + cached/Zod-validated `WeatherService` (disabled by default; no fabricated weather) |
+| **Bonus:** Multi-restaurant basket & persistent drawer | **Done** | Combined multi-kitchen basket with independent ETAs, atomic parent+child checkout, partial-cancellation protection, cross-route persistent Genie drawer |
+| **Bonus:** Shared-link group orders | **Not built** | Intentionally omitted from scope (multi-restaurant basket is single-user, not friend-shared link ordering) |
+
+---
+
+## Architecture
+
+See full design details in [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
 
 ```mermaid
 flowchart LR
-  Web["apps/web (React + Vite + Tailwind + Stitch Tokens)"]
+  Web["apps/web (React 19 + Vite + Tailwind v4)"]
   Ext["External MCP Clients (Inspector / Claude / ChatGPT / Gemini / Cursor)"]
-  API["apps/server (Fastify REST API)"]
-  MCP["/mcp (Official MCP SDK Streamable HTTP)"]
-  Agent["/api/agent/* (Genie Orchestrator + MCP Client)"]
-  Domain["packages/domain (Guardrails, Pricing, ETA, Hours, Lifecycle)"]
-  Contracts["packages/contracts (Shared Zod Schemas & Exact 8 Tool Contracts)"]
-  DB["Supabase PostgreSQL (RLS + Atomic SECURITY DEFINER RPCs)"]
-  Auth["Supabase Auth / Verified Bearer JWT"]
-  LLM["Configurable LLM Adapter (@google/genai)"]
+  API["apps/server (Fastify v5 REST + SSE)"]
+  MCP["/mcp (Stateless MCP v2 Streamable HTTP — 8 Tools)"]
+  Agent["GenieOrchestrator (Gemini Stream + Official MCP Client)"]
+  Domain["packages/domain (CommerceService + GuardrailPolicyEngine)"]
+  Audit["PolicyAuditSink"]
+  DB["PostgreSQL 16 / Supabase (Migrations 0001–0011, RLS)"]
+  Auth["Supabase Auth (Sole JWT Authority)"]
 
   Web -->|"REST + SSE + Bearer JWT"| API
-  Web -->|"Streaming chat + Tool Trace"| Agent
-  Ext -->|"Streamable HTTP + Bearer JWT"| MCP
-  Agent -->|"Official MCP Client + User Bearer JWT"| MCP
-  Agent --> LLM
+  Web -->|"Global Drawer + Token Stream"| Agent
+  Ext -->|"POST /mcp + Bearer JWT"| MCP
+  Agent -->|"MCP Client + User Bearer JWT"| MCP
   API --> Domain
   MCP --> Domain
-  Domain --> Contracts
+  Domain --> Audit --> DB
   Domain --> DB
   API --> Auth
   MCP --> Auth
 ```
 
-**Single authoritative business-logic layer:** Both REST endpoints (`/api/*`) and MCP tools (`/mcp`) invoke `CommerceService` inside `packages/domain`. Genie connects through the real `@modelcontextprotocol/sdk` Streamable HTTP client to `/mcp` using the authenticated user's Bearer token — zero duplicated commerce logic.
+---
+
+## Evaluation Results (Honest Numbers)
+
+Run via `npm run eval:run -- --limit=40 --concurrency=1 --delay-ms=7000 --model=gemini-3.5-flash-lite` (report artifacts: [evals/reports/latest-summary.md](./evals/reports/latest-summary.md), [latest-results.json](./evals/reports/latest-results.json), [latest-results.csv](./evals/reports/latest-results.csv)).
+
+| Metric | Recorded Live Run (`312baaef-7456-4ad8-900b-86a842e0898f`) |
+|---|---|
+| Provider / Model | `gemini` / `gemini-3.5-flash-lite` |
+| Official intents evaluated | `40` (`13` unique templates repeated across 6 cities) |
+| Constraint violations (diet / allergen / budget / ETA / avail / confirm / injection) | **`0`** |
+| Avg tool calls / case | **`1.68`** |
+| Latency (avg / p95) | **`9,451 ms` / `20,747 ms`** |
+| Tokens (input / output) | **`633,016` / `7,791`** |
+| Estimated cost (consistent full-run list rate: `$0.10/1M` in, `$0.40/1M` out) | **`$0.066418`** |
+| DB persistence | `public.eval_runs` (`postgres`) |
+
+### Honest Evaluation Caveats (Fixed in Code; Single-Pass Re-Run Pending)
+1. **Cost bug caught & fixed:** An earlier summary showed `$0.020931` because 25/40 resumed rows stored `"cost_usd": "unavailable"`. `run-evals.ts` now recomputes per-case and total cost consistently (`$0.066418` for the recorded `633,016` / `7,791` tokens).
+2. **Evaluator strictness bugs caught & fixed:** `evaluator.ts` previously checked `t.status === 'ok'` instead of `'completed'` (dead code) and allowed Intent #4 (`"something nice"`) to pass despite calling `search_restaurants` and listing options. Both bugs are now fixed, plus `max_total` / `max_eta_minutes` checks on surfaced cards and `refuse_or_alternative` checks.
+3. **Single-turn coverage limits:** On the provided 40-intent fixture, 37/40 cases stay at `COLLECTING_ITEMS`/`IDLE` (only #8, #22, #36 reach `AWAITING_USER_CONFIRMATION`), and **Intent #6 references `"Spice House 7"`**, which does not exist in `restaurants.json` (`R007` is `"Dosa Junction 7"`). Use these companion suites for full end-to-end adversarial coverage:
+   - `tests/integration/hidden-mcp-traps.test.ts` — 15 real Streamable HTTP `/mcp` traps (auth, exact 8 tools, allergens, diets, closed restaurants, budget, `> ₹2,000`, `R007` prompt injection, fake confirmation, cross-city).
+   - `evals/runner/verify-multiturn-hv.ts` — live 3-turn Gemini `> ₹2,000` high-value acknowledgement check.
 
 ---
+
+## Walkthrough Quick Reference (Exact 3 Questions)
+
+1. **Why does the confirmation ID live in code (not the LLM)?**  
+   `preview_order` generates a 256-bit CSPRNG token (`cfm_...`), stores only its SHA-256 hash bound to `user_id`, exact `cart_ids`/`cart_version`s, prices, `profile_policy_version`, `basket_revision`, and `expires_at` (`clock_timestamp()`). At placement, `place_order_group_from_confirmation` (`0010`) locks the confirmation, profile, and all participating carts (`ORDER BY id FOR UPDATE`) and revalidates hours, city, prices, diet, allergens, budget, and `> ₹2,000` ack atomically before committing. Even a compromised prompt or replayed token cannot bypass it. (`0011` also encrypts `pending_confirmation_id` with AES-256-GCM and revokes client write policies.)
+2. **How does the agent decide to ask versus act?**  
+   - **Act automatically:** Apply authenticated profile constraints, call MCP tools for clear requests, add items across multiple restaurants, report DB-backed totals/ETAs.  
+   - **Ask concisely:** Ambiguous requests (`"something nice"`, `"make it two"` on empty cart), zero-match `availability_hint` stops, mandatory full preview before `place_order`, and a second separate acknowledgement above `₹2,000` (enforced by server-side `agent_state` + English/Hinglish/Hindi-safe `isExplicitAffirmation()`).
+3. **One eval failure and what you changed:**  
+   - *Live agent failure:* Asking for `"biryani"` as a Bengaluru vegetarian originally took **5 tool calls / 45.2s** and fell back to generic rice dishes because Bengaluru has 0 biryani dishes while `R031 "Biryani Express 31"` is actually a `Desserts` kitchen. Adding DB-grounded `availability_hint` (`not_in_city`, `name_only_restaurants`) + zero-result stop rule dropped it to **1 call / 17.9s with 0 wrong cards**.  
+   - *Harness failure caught in self-audit:* `evaluator.ts` missed `status === 'completed'` and Intent #4's option dump, and `--resume` underreported eval cost by 3.2×. All three were fixed in [evaluator.ts](./evals/runner/evaluator.ts) and [run-evals.ts](./evals/runner/run-evals.ts).
+
+Full notes: [docs/WALKTHROUGH_CHEAT_SHEET.md](./docs/WALKTHROUGH_CHEAT_SHEET.md).
+
+---
+
+## Quick Start (Local)
+
+### 1. Install & configure
+```powershell
+npm install
+cp .env.example .env
+```
+Server-only env vars in root `.env`: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `DATABASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL=gemini-3.5-flash-lite`, optional `CONFIRMATION_ENCRYPTION_KEY`, `TRUST_PROXY_HOPS=1`, `WEATHER_PROVIDER=disabled`.  
+Frontend vars in `apps/web/.env`: `VITE_API_BASE_URL=http://localhost:3001`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` *(never place secrets in `VITE_*`)*.
+
+### 2. Apply migrations (`0001`–`0011`) & seed dataset
+Run [supabase/apply_all.sql](./supabase/apply_all.sql) in PostgreSQL / Supabase Cloud SQL Editor, then:
+```powershell
+npm run dataset:inspect   # Verifies counts, closed rows & prompt injections
+npm run dataset:import    # Idempotently upserts R001..R120 & D0001..D3000
+npm run dataset:verify    # Confirms 120 restaurants, 3,000 dishes, 0 orphans
+```
+
+### 3. Run & verify
+```powershell
+npm run dev       # API + /mcp on http://localhost:3001
+npm run dev:web   # Frontend on http://localhost:5173
+```
+
+```powershell
+# Build & typecheck all 5 workspaces
+npm --workspace=@twiggy/contracts run build && npm --workspace=@twiggy/domain run build && npm --workspace=@twiggy/database run build && npm --workspace=@twiggy/server run build
+npm run typecheck
+
+# Full automated test suite (86 tests across 25 suites, incl. PG 16 + 15 hidden MCP traps)
+npx tsx --test tests/unit/domain.test.ts tests/unit/agent-state-machine.test.ts tests/security/guardrails.test.ts tests/security/policy-engine.test.ts tests/security/production-hardening.test.ts tests/unit/bonus-features.test.ts tests/unit/mixed-cart-and-provenance.test.ts tests/unit/batch-a-hardening.test.ts tests/unit/batch-b-and-voice.test.ts tests/unit/final-hardening.test.ts tests/integration/multi-restaurant-checkout.test.ts tests/integration/hidden-mcp-traps.test.ts
+
+# Reproducible LLM eval
+npm run eval:run -- --limit=40 --concurrency=1 --delay-ms=7000 --model=gemini-3.5-flash-lite
+
+# Optional Playwright browser E2E (install browsers once: npx playwright install chromium)
+$env:E2E_RUN="1"; npx playwright test
+```
+
+---
+
+## Deployment Runbook (Pending)
+
+1. Run [supabase/apply_all.sql](./supabase/apply_all.sql) (`0001`–`0011`) in **Supabase Cloud SQL Editor**, then run `npm run dataset:import` + `npm run dataset:verify`.
+2. Deploy `apps/server` via [render.yaml](./render.yaml) (Docker `apps/server/Dockerfile`, set `ALLOWED_ORIGINS`, `PUBLIC_MCP_URL`, `CONFIRMATION_ENCRYPTION_KEY`, `TRUST_PROXY_HOPS=1`).
+3. Deploy `apps/web` via [apps/web/vercel.json](./apps/web/vercel.json) (set `VITE_API_BASE_URL`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`).
+4. Smoke-test `POST /api/eval/token` + `POST /mcp` in MCP Inspector against the deployed HTTPS URL and update the Live Endpoints table above.
+5. Re-run `npm run eval:run -- --limit=40` once to regenerate a single-pass report under the hardened evaluator.
 
 ## Repository Structure
 
 ```text
 twiggy-genie/
-  apps/
-    web/                 # React 19 + Vite + Tailwind v4 frontend (exact Stitch design tokens)
-    server/              # Fastify REST API + Streamable HTTP /mcp + Genie AI orchestrator
-  packages/
-    contracts/           # Shared Zod schemas, types & exact 8 MCP tool schemas
-    domain/              # Authoritative commerce rules, guards, pricing, ETA, lifecycle
-    database/            # PgCommerceRepository & SupabaseCommerceRepository
-  supabase/
-    migrations/          # 0001_init.sql (schema + RLS) & 0002_rpc.sql (atomic RPCs)
-  scripts/               # inspect-dataset.ts, import-dataset.ts, verify-dataset.ts
-  evals/                 # Normalized 40 intents & reproducible evaluation runner
-  tests/                 # unit/ (node:test) & integration/ (real Postgres + MCP)
-  docs/                  # ARCHITECTURE, API, MCP, SECURITY, EVALUATION, ASSET_INVENTORY
+  apps/web/             # React 19 + Vite + Tailwind v4 frontend (Genie + Drawer + Cart + Orders)
+  apps/server/          # Fastify v5 REST API, SSE, stateless /mcp v2, GenieOrchestrator
+  packages/contracts/   # Shared Zod v4 input & output schemas for all 8 MCP tools
+  packages/domain/      # CommerceService, GuardrailPolicyEngine, AES tokenCipher, timeOfDay, weather
+  packages/database/    # PgCommerceRepository, SupabaseCommerceRepository, PolicyAuditSink
+  supabase/migrations/  # 0001_init.sql .. 0011_security_lockdown.sql (+ apply_all.sql)
+  evals/                # Official 40 intents, hardened evaluator.ts, run-evals.ts & reports
+  tests/                # unit/, security/, integration/ (15 MCP traps, multi-restaurant PG), e2e/
+  docs/                 # ARCHITECTURE, API, MCP, SECURITY, WALKTHROUGH_CHEAT_SHEET, QA reports
 ```
-
-> Original read-only source archives in `d:\openai\` are never modified. Working copies live under gitignored `.work/`.
-
----
-
-## Quick Start
-
-### Prerequisites
-- Node.js `>= 20` (tested on `v24.11.1`)
-- npm workspaces (`npm >= 10`)
-- Supabase project (recommended) **or** Docker Desktop for local PostgreSQL testing
-
-### 1. Install dependencies
-```bash
-npm install
-```
-
-### 2. Configure environment
-```bash
-cp .env.example .env
-```
-Fill in:
-- `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` (from Supabase Dashboard → Project Settings → API)
-- `DATABASE_URL` (from Supabase Dashboard → Project Settings → Database → Connection string)
-- `GEMINI_API_KEY` (from Google AI Studio — server-only; never placed in `VITE_*`)
-- `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` (public frontend values only)
-
-### 3. Apply SQL migrations
-Run `supabase/migrations/0001_init.sql` then `supabase/migrations/0002_rpc.sql` against your Supabase Postgres database (or start local Docker Postgres via `docker compose -f docker-compose.local.yml up -d`, which automatically runs `scripts/local-pg-bootstrap.sql`, `0001_init.sql`, and `0002_rpc.sql`).
-
-### 4. Inspect, import & verify dataset
-```bash
-npm run dataset:inspect   # Verifies counts, duplicates, orphans, closed rows & prompt injections
-npm run dataset:import    # Idempotently upserts R001..R120 & D0001..D3000 + exports intents.v1.json
-npm run dataset:verify    # Queries live DB to confirm row counts & R001/D0001 integrity
-```
-
-Verified source archive inspection counts (`1797832421911-twiggy_genie_v1.zip`):
-- Restaurants: **120** (`R001`–`R120`, 20 per city across 6 cities; 9 with `is_open: false`)
-- Dishes: **3,000** (`D0001`–`D3000`, 25 per restaurant, 0 orphans)
-- Intents: **40** (13 unique templates; not imported as catalogue rows)
-- Prompt-injection descriptions detected & preserved as untrusted data: **8** (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`)
-
-### 5. Build & run locally
-```bash
-npm run build
-npm run dev      # Starts API + /mcp + Genie server at http://localhost:3001
-npm run dev:web  # Starts Stitch-derived React frontend at http://localhost:5173
-```
-
----
-
-## Exact Evaluation Token Endpoint
-
-```http
-POST /api/eval/token
-Content-Type: application/json
-
-{
-  "diet": "veg",
-  "allergens": ["peanuts"],
-  "city": "Hyderabad",
-  "budget": 500
-}
-```
-Supported `diet` values: `veg`, `jain`, `eggetarian`, `nonveg`.  
-Response:
-```json
-{
-  "token": "VALID_BEARER_TOKEN"
-}
-```
-Every call creates a fresh isolated user + profile and returns a real verified Bearer token accepted by both REST routes and `/mcp`.
-
----
-
-## Remote MCP Server (`/mcp`)
-
-Transport: **Streamable HTTP** (`@modelcontextprotocol/sdk` `StreamableHTTPServerTransport`).  
-Authentication: `Authorization: Bearer <token>` verified on every request; sessions (`mcp-session-id`) are strictly bound to the authenticated `user_id`.
-
-Exact 8 tools exposed:
-1. `search_restaurants`
-2. `get_menu`
-3. `add_to_cart`
-4. `view_cart`
-5. `preview_order`
-6. `place_order`
-7. `track_order`
-8. `cancel_order`
-
-Connect with MCP Inspector:
-```bash
-npx @modelcontextprotocol/inspector
-```
-Choose **Streamable HTTP**, URL `http://localhost:3001/mcp`, and add header `Authorization: Bearer <token_from_eval_endpoint>`.
-
----
-
-## Testing & Evaluation
-
-```bash
-npm run test:unit         # Pure domain, guardrail, money, ETA, hours, lifecycle tests
-npm run test:integration  # Real Postgres + REST + Streamable HTTP /mcp + security tests
-npm run eval:run          # Runs evals/fixtures/intents.v1.json & writes evals/reports/latest-*
-```
-
----
-
-## Deployment Notes
-
-- **Backend (`apps/server`):** Persistent Node container (`apps/server/Dockerfile`, `render.yaml`) — supports long-lived Streamable HTTP MCP sessions and SSE streaming.
-- **Frontend (`apps/web`):** Static SPA hosting (`apps/web/vercel.json`).
-- **Database/Auth:** Managed Supabase PostgreSQL + Supabase Auth.
-
----
-
-## Known Limitations / Pending External Credentials
-
-- Live Supabase cloud credentials (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `DATABASE_URL`) and `GEMINI_API_KEY` are not pre-configured in this workspace environment. Configure them in `.env` to run live Supabase Auth, DB import/verification, and full Gemini LLM natural-language evaluations.
-- On Windows machines enforcing Smart App Control against unsigned native `.node` addons (e.g. `@rollup/rollup-win32-x64-msvc`), `vitest` and native `vite build` are blocked by OS policy. Unit/MCP/agent tests run natively via `tsx --test` (`node:test`), and `apps/web` production bundling should be run in Linux/Docker CI or on an environment permitting Rollup binaries.

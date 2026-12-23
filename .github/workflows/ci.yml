@@ -1,0 +1,23 @@
+name: Twiggy Genie CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm --workspace=@twiggy/contracts run build && npm --workspace=@twiggy/domain run build && npm --workspace=@twiggy/database run build && npm --workspace=@twiggy/server run build
+      - run: npm run typecheck
+      - run: npx tsx --test tests/unit/domain.test.ts tests/unit/agent-state-machine.test.ts tests/security/guardrails.test.ts tests/security/policy-engine.test.ts tests/security/production-hardening.test.ts tests/unit/bonus-features.test.ts tests/unit/mixed-cart-and-provenance.test.ts tests/unit/batch-a-hardening.test.ts tests/unit/batch-b-and-voice.test.ts tests/unit/final-hardening.test.ts
+      - run: npm run eval:run -- --dry-run --limit=10
+      - run: npm --workspace=@twiggy/web run build

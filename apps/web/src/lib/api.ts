@@ -1,6 +1,8 @@
 import type {
+  ActiveBudgetAuthorizationView,
   CartView,
   Diet,
+  OrderGroupView,
   OrderPreviewResult,
   OrderView,
   Profile,
@@ -8,6 +10,8 @@ import type {
   DishSummary,
   ToolTraceEvent,
   AgentState,
+  PageContext,
+  SavedCartSummary,
   UpdateProfileInput,
   UserPreference,
   PreferenceSource,
@@ -132,7 +136,7 @@ export const api = {
         city: string;
         cuisine: string;
         description_untrusted: string;
-        rating: number;
+        rating: number | null;
         hours: { open_hours: string; accepts_orders: boolean; status_label: string };
         eta: { eta_minutes: number; eta_is_approximate: boolean; label: string };
       };
@@ -165,14 +169,42 @@ export const api = {
 
   clearCart: (token: string) => apiFetch<CartView>('/api/cart', token, { method: 'DELETE' }),
 
-  previewOrder: (token: string, body: { delivery_address?: string; explicit_budget_rupees?: number } = {}) =>
+  clearRestaurantGroup: (token: string, restaurantId: string) =>
+    apiFetch<CartView>(`/api/cart/groups/${encodeURIComponent(restaurantId)}`, token, { method: 'DELETE' }),
+
+  listSavedCarts: (token: string) => apiFetch<SavedCartSummary[]>('/api/cart/saved', token),
+
+  switchCartRestaurant: (token: string, restaurantId: string) =>
+    apiFetch<CartView>('/api/cart/switch', token, {
+      method: 'POST',
+      body: JSON.stringify({ restaurant_id: restaurantId }),
+    }),
+
+  previewOrder: (
+    token: string,
+    body: { delivery_address?: string; explicit_budget_rupees?: number; restaurant_ids?: string[] } = {}
+  ) =>
     apiFetch<OrderPreviewResult>('/api/orders/preview', token, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
 
+  authorizeCheckoutBudget: (
+    token: string,
+    body: { challenge_id: string; authorized_budget_rupees: number; explicit_confirm: true }
+  ) =>
+    apiFetch<ActiveBudgetAuthorizationView>('/api/checkout/budget-authorizations', token, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  revokeCheckoutBudget: (token: string) =>
+    apiFetch<{ revoked: boolean }>('/api/checkout/budget-authorizations', token, {
+      method: 'DELETE',
+    }),
+
   placeOrder: (token: string, confirmationId: string, highValueAcknowledged = false) =>
-    apiFetch<OrderView>('/api/orders', token, {
+    apiFetch<OrderView | OrderGroupView>('/api/orders', token, {
       method: 'POST',
       body: JSON.stringify({
         confirmation_id: confirmationId,
@@ -182,16 +214,81 @@ export const api = {
 
   listOrders: (token: string) => apiFetch<OrderView[]>('/api/orders', token),
 
+  listOrderGroups: (token: string) => apiFetch<OrderGroupView[]>('/api/order-groups', token),
+
   trackOrder: (token: string, orderId: string) =>
-    apiFetch<OrderView>(`/api/orders/${encodeURIComponent(orderId)}`, token),
+    apiFetch<OrderView | OrderGroupView>(`/api/orders/${encodeURIComponent(orderId)}`, token),
 
   cancelOrder: (token: string, orderId: string, reason?: string) =>
-    apiFetch<OrderView>(`/api/orders/${encodeURIComponent(orderId)}/cancel`, token, {
+    apiFetch<OrderView | OrderGroupView>(`/api/orders/${encodeURIComponent(orderId)}/cancel`, token, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+
+  cancelOrderGroup: (token: string, groupId: string, reason?: string) =>
+    apiFetch<OrderGroupView>(`/api/order-groups/${encodeURIComponent(groupId)}/cancel`, token, {
       method: 'POST',
       body: JSON.stringify({ reason }),
     }),
 
   agentStatus: () => apiFetch<{ configured: boolean }>('/api/agent/status', null),
+
+  listConversations: (token: string) =>
+    apiFetch<
+      Array<{
+        id: string;
+        title: string;
+        agent_state: AgentState;
+        pending_preview_snapshot: OrderPreviewResult | null;
+        pending_confirmation_expires_at: string | null;
+        created_at: string;
+        updated_at: string;
+      }>
+    >('/api/agent/conversations', token),
+
+  createConversation: (token: string, title?: string) =>
+    apiFetch<{
+      id: string;
+      title: string;
+      agent_state: AgentState;
+      created_at: string;
+      updated_at: string;
+    }>('/api/agent/conversations', token, {
+      method: 'POST',
+      body: JSON.stringify(title ? { title } : {}),
+    }),
+
+  getConversation: (token: string, conversationId: string) =>
+    apiFetch<{
+      conversation: {
+        id: string;
+        title: string;
+        agent_state: AgentState;
+        pending_preview_snapshot: OrderPreviewResult | null;
+        pending_confirmation_expires_at: string | null;
+        created_at: string;
+        updated_at: string;
+      };
+      messages: Array<{
+        id: string;
+        role: 'user' | 'assistant' | 'system';
+        content: string;
+        metadata?: {
+          tool_traces?: ToolTraceEvent[];
+          cards?: Array<{ restaurant_name: string; dish: DishSummary; accepts_orders: boolean }>;
+          preview?: OrderPreviewResult | null;
+        };
+        created_at: string;
+      }>;
+      tool_events: ToolTraceEvent[];
+    }>(`/api/agent/conversations/${encodeURIComponent(conversationId)}`, token),
+
+  deleteConversation: (token: string, conversationId: string) =>
+    apiFetch<{ deleted: boolean; id: string }>(
+      `/api/agent/conversations/${encodeURIComponent(conversationId)}`,
+      token,
+      { method: 'DELETE' }
+    ),
 
   getPreferences: (token: string) =>
     apiFetch<{ personalization_enabled: boolean; preferences: UserPreference[] }>('/api/preferences', token),
@@ -274,7 +371,7 @@ export const api = {
 
   streamAgentChat: async (
     token: string,
-    payload: { conversation_id?: string; message: string },
+    payload: { conversation_id?: string; message: string; page_context?: PageContext },
     handlers: {
       onState?: (state: AgentState) => void;
       onToolTrace?: (trace: ToolTraceEvent) => void;
@@ -290,7 +387,8 @@ export const api = {
         cards?: Array<{ restaurant_name: string; dish: DishSummary; accepts_orders: boolean }>;
       }) => void;
       onError?: (err: { code: string; message: string }) => void;
-    }
+    },
+    options?: { signal?: AbortSignal }
   ): Promise<void> => {
     const res = await fetch(`${API_BASE}/api/agent/chat`, {
       method: 'POST',
@@ -300,6 +398,7 @@ export const api = {
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(payload),
+      signal: options?.signal,
     });
 
     if (!res.ok || !res.body) {

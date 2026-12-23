@@ -75,7 +75,7 @@ export class GuardrailPolicyEngine {
     }
 
     const quality = evaluateDishDataQuality(dish, profile.allergens.length > 0, ctx.now);
-    const diet = evaluateDietaryPolicy(profile.diet, dish, ctx.now);
+    const diet = evaluateDietaryPolicy(profile.diet, dish, ctx.now, profile.diet_enforcement_mode ?? 'strict');
     const allergen = evaluateAllergenPolicy(profile.allergens, dish, ctx.now);
 
     const decisions = [quality, diet, allergen];
@@ -100,7 +100,8 @@ export class GuardrailPolicyEngine {
       projectedTotalPaise: number;
       explicitDishMaxPricePaise?: number;
       explicitOrderTotalCapPaise?: number;
-      profileBudgetOverrideConfirmed?: boolean;
+      authorizedOneTimeBudgetPaise?: number | null;
+      requireAuthorizationForDefault?: boolean;
     }
   ): void {
     this.enforce(ctx, evaluateIdentity(ctx));
@@ -133,6 +134,8 @@ export class GuardrailPolicyEngine {
       );
     }
 
+    // Enforce explicit lower caps at add_to_cart; allow exceeding saved default during basket construction
+    // (CommerceService surfaces a structured budget_warning on CartView and blocks at preview_order/place_order).
     if (input.explicitOrderTotalCapPaise !== undefined) {
       this.enforce(
         ctx,
@@ -140,6 +143,9 @@ export class GuardrailPolicyEngine {
           cartId: input.cart?.id,
           totalPaise: input.projectedTotalPaise,
           explicitOrderTotalCapPaise: input.explicitOrderTotalCapPaise,
+          profileDefaultBudgetPaise: ctx.profile?.default_budget_paise ?? null,
+          authorizedOneTimeBudgetPaise: input.authorizedOneTimeBudgetPaise ?? null,
+          requireAuthorizationForDefault: input.requireAuthorizationForDefault ?? false,
           now: ctx.now,
         })
       );
@@ -155,6 +161,8 @@ export class GuardrailPolicyEngine {
       dishesById: Map<string, Dish>;
       totalPaise: number;
       explicitOrderTotalCapPaise?: number;
+      authorizedOneTimeBudgetPaise?: number | null;
+      enforceBudget?: boolean;
     }
   ): void {
     this.enforce(ctx, evaluateIdentity(ctx));
@@ -180,13 +188,16 @@ export class GuardrailPolicyEngine {
       }
     }
 
-    if (input.explicitOrderTotalCapPaise !== undefined) {
+    if (input.enforceBudget !== false) {
       this.enforce(
         ctx,
         evaluateOrderTotalBudget({
           cartId: input.cart.id,
           totalPaise: input.totalPaise,
           explicitOrderTotalCapPaise: input.explicitOrderTotalCapPaise,
+          profileDefaultBudgetPaise: ctx.profile?.default_budget_paise ?? null,
+          authorizedOneTimeBudgetPaise: input.authorizedOneTimeBudgetPaise ?? null,
+          requireAuthorizationForDefault: true,
           now: ctx.now,
         })
       );
@@ -213,6 +224,8 @@ export class GuardrailPolicyEngine {
       items: StoredCartItem[];
       dishesById: Map<string, Dish>;
       highValueAcknowledged: boolean;
+      aggregateTotalPaise?: number;
+      authorizedOneTimeBudgetPaise?: number | null;
     }
   ): void {
     this.enforce(ctx, evaluateIdentity(ctx));
@@ -254,6 +267,21 @@ export class GuardrailPolicyEngine {
       }
     }
 
+    const totalToCheck = input.aggregateTotalPaise ?? input.confirmation?.total_paise;
+    if (totalToCheck !== undefined) {
+      this.enforce(
+        ctx,
+        evaluateOrderTotalBudget({
+          cartId: input.cart?.id,
+          totalPaise: totalToCheck,
+          profileDefaultBudgetPaise: ctx.profile?.default_budget_paise ?? null,
+          authorizedOneTimeBudgetPaise: input.authorizedOneTimeBudgetPaise ?? null,
+          requireAuthorizationForDefault: true,
+          now: ctx.now,
+        })
+      );
+    }
+
     if (input.confirmation) {
       this.enforce(
         ctx,
@@ -266,6 +294,70 @@ export class GuardrailPolicyEngine {
         })
       );
     }
+  }
+
+  public assertCanPlaceOrderGroup(
+    ctx: PolicyContext,
+    input: {
+      groups: Array<{
+        cart: StoredCart;
+        restaurant: Restaurant;
+        items: StoredCartItem[];
+        dishesById: Map<string, Dish>;
+      }>;
+      totalPaise: number;
+      authorizedOneTimeBudgetPaise?: number | null;
+      highValueAcknowledged: boolean;
+      confirmationId: string;
+    }
+  ): void {
+    this.enforce(ctx, evaluateIdentity(ctx));
+    for (const g of input.groups) {
+      this.enforce(ctx, evaluateOwnership(ctx, 'cart', g.cart.id, g.cart.user_id));
+      this.enforce(ctx, evaluateRestaurantAvailability(g.restaurant, ctx.now));
+      this.enforce(
+        ctx,
+        evaluateCartSnapshotIntegrity({
+          cart: g.cart,
+          items: g.items,
+          dishesById: g.dishesById,
+          now: ctx.now,
+        })
+      );
+      for (const item of g.items) {
+        const dish = g.dishesById.get(item.dish_id);
+        if (dish) {
+          this.enforce(ctx, evaluateDishAvailability(dish, ctx.now));
+          const safety = this.evaluateDishSafety(ctx, dish);
+          for (const d of safety.decisions) {
+            this.emit(ctx, d);
+            if (!d.allowed) throw new PolicyError(d);
+          }
+        }
+      }
+    }
+
+    this.enforce(
+      ctx,
+      evaluateOrderTotalBudget({
+        totalPaise: input.totalPaise,
+        profileDefaultBudgetPaise: ctx.profile?.default_budget_paise ?? null,
+        authorizedOneTimeBudgetPaise: input.authorizedOneTimeBudgetPaise ?? null,
+        requireAuthorizationForDefault: true,
+        now: ctx.now,
+      })
+    );
+
+    this.enforce(
+      ctx,
+      evaluateHighValueAuthorization({
+        confirmationId: input.confirmationId,
+        totalPaise: input.totalPaise,
+        thresholdPaise: ctx.pricingPolicy.highValueThresholdPaise,
+        acknowledged: input.highValueAcknowledged,
+        now: ctx.now,
+      })
+    );
   }
 
   public assertCanTrackOrder(ctx: PolicyContext, order: StoredOrder | null, orderId: string): void {

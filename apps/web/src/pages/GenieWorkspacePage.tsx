@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
-import type { AgentState, DishSummary, OrderPreviewResult, ToolTraceEvent } from '@twiggy/contracts';
+import { useNavigate } from 'react-router-dom';
 import { DishCard } from '../components/DishCard';
+import { renderInlineMarkdown } from '../components/MessageFormatting';
 import { Shell } from '../components/Shell';
 import { ToolActivityPanel } from '../components/ToolActivityPanel';
 import {
@@ -12,7 +12,7 @@ import {
   type VoiceState,
 } from '../components/VoiceControls';
 import { useAuth } from '../context/AuthContext';
-import { api } from '../lib/api';
+import { useGenie } from '../context/GenieContext';
 import {
   VOICE_INITIAL_TIMEOUT_MS,
   VOICE_SILENCE_TIMEOUT_MS,
@@ -20,57 +20,6 @@ import {
   speakText,
   stopSpeaking,
 } from '../lib/speech';
-
-interface RecommendedCard {
-  restaurant_name: string;
-  dish: DishSummary;
-  accepts_orders: boolean;
-}
-
-interface ChatTurn {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  timestamp: string;
-  traces?: ToolTraceEvent[];
-  preview?: OrderPreviewResult | null;
-  cards?: RecommendedCard[];
-  error?: boolean;
-}
-
-/**
- * Safely renders lightweight inline **bold**, `code`, and *italic* segments as React elements (no raw HTML injection).
- */
-function renderInlineBold(text: string): React.ReactNode {
-  const parts = text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`|\*[^*\n]+\*)/g);
-  return parts.map((part, i) => {
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-      return (
-        <strong key={i} className="font-semibold text-deep-charcoal">
-          {part.slice(2, -2)}
-        </strong>
-      );
-    }
-    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
-      return (
-        <code
-          key={i}
-          className="font-mono text-[12px] bg-surface-container-low border border-soft-neutral-border px-1.5 py-0.5 rounded-[5px] text-deep-forest-green"
-        >
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-    if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
-      return (
-        <em key={i} className="italic text-muted-gray-green">
-          {part.slice(1, -1)}
-        </em>
-      );
-    }
-    return <React.Fragment key={i}>{part}</React.Fragment>;
-  });
-}
 
 const STARTER_PROMPTS = [
   'Order something spicy under ₹300 that arrives in 30 minutes, no peanuts.',
@@ -80,16 +29,18 @@ const STARTER_PROMPTS = [
 ];
 
 export function GenieWorkspacePage() {
-  const { token, profile, cart, llmConfigured, refreshCart, setPreview, addDishToCart } = useAuth();
+  const { profile, cart, llmConfigured, addDishToCart } = useAuth();
+  const {
+    agentState,
+    turns,
+    liveTraces,
+    busy,
+    loadingHistory,
+    sendMessage: sendGenieMessage,
+  } = useGenie();
   const [addingDishId, setAddingDishId] = useState<string | null>(null);
-  const location = useLocation();
   const navigate = useNavigate();
-  const [conversationId, setConversationId] = useState<string | undefined>(undefined);
-  const [agentState, setAgentState] = useState<AgentState>('IDLE');
-  const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [input, setInput] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [liveTraces, setLiveTraces] = useState<ToolTraceEvent[]>([]);
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
   const [voiceLocale, setVoiceLocale] = useState<'en-IN' | 'hi-IN'>('en-IN');
   const [voiceTranscript, setVoiceTranscript] = useState('');
@@ -244,119 +195,14 @@ export function GenieWorkspacePage() {
   };
 
   useEffect(() => {
-    const state = location.state as { newChat?: number } | null;
-    if (state?.newChat) {
-      setConversationId(undefined);
-      setTurns([]);
-      setLiveTraces([]);
-      setAgentState('IDLE');
-    }
-  }, [location.state]);
-
-  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [turns, liveTraces, busy]);
 
   const sendMessage = async (text: string) => {
     const trimmed = text.trim();
-    if (!trimmed || !token || busy) return;
-
-    const userTurn: ChatTurn = {
-      id: `u-${Date.now()}`,
-      role: 'user',
-      content: trimmed,
-      timestamp: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
-    };
-    setTurns((prev) => [...prev, userTurn]);
+    if (!trimmed || busy) return;
     setInput('');
-    setBusy(true);
-    setLiveTraces([]);
-
-    const traceMap = new Map<string, ToolTraceEvent>();
-    let streamedReply = '';
-    let latestPreview: OrderPreviewResult | null = null;
-    let latestCards: RecommendedCard[] = [];
-    let encounteredError: { code: string; message: string } | null = null;
-
-    try {
-      await api.streamAgentChat(
-        token,
-        { conversation_id: conversationId, message: trimmed },
-        {
-          onState: (s) => setAgentState(s),
-          onToolTrace: (t) => {
-            traceMap.set(t.trace_id, t);
-            setLiveTraces(Array.from(traceMap.values()));
-          },
-          onPreview: (p) => {
-            latestPreview = p;
-            setPreview(p);
-          },
-          onCards: (cards) => {
-            latestCards = cards;
-          },
-          onToken: (delta) => {
-            streamedReply += delta;
-          },
-          onDone: (done) => {
-            setConversationId(done.conversation_id);
-            setAgentState(done.agent_state);
-            if (done.preview) setPreview(done.preview);
-            setTurns((prev) => [
-              ...prev,
-              {
-                id: `a-${Date.now()}`,
-                role: 'assistant',
-                content: done.reply || streamedReply,
-                timestamp: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
-                traces: done.tool_traces,
-                preview: done.preview ?? latestPreview,
-                cards: done.cards && done.cards.length > 0 ? done.cards : latestCards,
-              },
-            ]);
-          },
-          onError: (err) => {
-            encounteredError = err;
-            setTurns((prev) => [
-              ...prev,
-              {
-                id: `e-${Date.now()}`,
-                role: 'assistant',
-                content: `${err.code}: ${err.message}`,
-                timestamp: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
-                traces: Array.from(traceMap.values()),
-                error: true,
-              },
-            ]);
-          },
-        }
-      );
-
-      if (!encounteredError) {
-        await refreshCart().catch(() => {});
-      }
-    } catch (err) {
-      const msg =
-        err instanceof Error && /failed to fetch/i.test(err.message)
-          ? 'Could not reach the Twiggy Genie server (network or CORS error). Make sure the backend is running on http://localhost:3001 and try again.'
-          : err instanceof Error
-            ? err.message
-            : 'Unexpected network error while contacting Genie.';
-      setTurns((prev) => [
-        ...prev,
-        {
-          id: `e-${Date.now()}`,
-          role: 'assistant',
-          content: `CONNECTION_ERROR: ${msg}`,
-          timestamp: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
-          traces: Array.from(traceMap.values()),
-          error: true,
-        },
-      ]);
-    } finally {
-      setLiveTraces([]);
-      setBusy(false);
-    }
+    await sendGenieMessage(trimmed, { path: '/' });
   };
 
   return (
@@ -415,6 +261,11 @@ export function GenieWorkspacePage() {
           </section>
 
           {/* Conversation Stream */}
+          {loadingHistory && turns.length === 0 && (
+            <div className="bg-surface-container border border-soft-neutral-border rounded-[12px] p-4 text-[13px] text-muted-gray-green">
+              Restoring your latest conversation...
+            </div>
+          )}
           {turns.map((turn) =>
             turn.role === 'user' ? (
               <div key={turn.id} className="flex flex-col items-end gap-1">
@@ -477,7 +328,7 @@ export function GenieWorkspacePage() {
                   }`}
                 >
                   <p className="font-body text-[15px] whitespace-pre-wrap leading-relaxed">
-                    {turn.error ? turn.content : renderInlineBold(turn.content)}
+                    {turn.error ? turn.content : renderInlineMarkdown(turn.content)}
                   </p>
                 </div>
 

@@ -23,7 +23,11 @@ export function reasonCodeToHttpStatus(code: PolicyReasonCode): number {
     case 'ALLERGEN_DATA_UNKNOWN':
     case 'UNSUPPORTED_ALLERGEN':
     case 'BUDGET_LIMIT_EXCEEDED':
+    case 'BUDGET_OVERRIDE_REQUIRED':
       return 422;
+    case 'BUDGET_AUTHORIZATION_INVALID':
+    case 'BUDGET_AUTHORIZATION_EXPIRED':
+      return 409;
     case 'INVALID_CONFIRMATION':
     default:
       return 400;
@@ -35,6 +39,7 @@ export class PolicyError extends DomainError {
 
   constructor(decision: PolicyDenyResult, extraDetails?: Record<string, unknown>) {
     super(decision.reason_code, decision.reason, reasonCodeToHttpStatus(decision.reason_code), {
+      ...(decision.metadata ?? {}),
       applicable_policy: decision.applicable_policy,
       required_action: decision.required_action,
       retryable: decision.retryable,

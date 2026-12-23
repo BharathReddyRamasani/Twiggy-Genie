@@ -5,6 +5,7 @@ interface DishCardProps {
   dish: DishSummary;
   restaurantName?: string;
   onAdd: (dishId: string) => void;
+  onRequestMixedCart?: (dish: DishSummary) => void;
   adding?: boolean;
   inCartQty?: number;
   disabled?: boolean;
@@ -14,11 +15,21 @@ export function DishCard({
   dish,
   restaurantName,
   onAdd,
+  onRequestMixedCart,
   adding = false,
   inCartQty = 0,
   disabled = false,
 }: DishCardProps) {
   const isEligible = dish.safety.eligible;
+  // Offer explicit family/mixed-cart switch ONLY when blocked solely by diet (NEVER for allergens!)
+  const canRequestFamilyMixed =
+    !isEligible &&
+    !dish.safety.diet_ok &&
+    dish.safety.allergen_ok &&
+    dish.veg_type !== null &&
+    dish.is_available &&
+    !disabled &&
+    Boolean(onRequestMixedCart);
   const vegLabel =
     dish.jain_friendly
       ? 'Jain-friendly'
@@ -108,14 +119,20 @@ export function DishCard({
 
         <div
           className={`px-3 py-2 rounded-[8px] text-[13px] ${
-            isEligible
-              ? 'bg-primary-container text-on-primary-container'
-              : 'bg-error-container text-on-error-container'
+            !isEligible
+              ? 'bg-error-container text-on-error-container'
+              : dish.eta.cross_city || dish.safety.diet_warning
+                ? 'bg-warning-container text-on-warning-container'
+                : 'bg-primary-container text-on-primary-container'
           }`}
         >
-          {isEligible
-            ? dish.match_reasons.join(' • ')
-            : dish.safety.reasons.join(' ')}
+          {!isEligible
+            ? dish.safety.reasons.join(' ')
+            : dish.eta.cross_city && dish.eta.cross_city_warning
+              ? dish.eta.cross_city_warning
+              : dish.safety.diet_warning
+                ? dish.safety.diet_warning
+                : dish.match_reasons.join(' • ')}
         </div>
       </div>
 
@@ -123,31 +140,44 @@ export function DishCard({
         <span className="font-label text-[12px] font-semibold text-muted-gray-green tabular-nums">
           Prep: {dish.prep_minutes} mins • {dish.id}
         </span>
-        <button
-          type="button"
-          disabled={disabled || !dish.is_available || !isEligible || adding}
-          onClick={() => onAdd(dish.id)}
-          className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-[8px] font-label text-[12px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-deep-forest-green ${
-            !dish.is_available || !isEligible || disabled
-              ? 'bg-surface-container-high text-muted-gray-green cursor-not-allowed border border-soft-neutral-border'
-              : inCartQty > 0
-                ? 'bg-deep-forest-green text-white hover:bg-on-primary-container'
-                : 'bg-primary-container text-on-primary-container border border-soft-neutral-border hover:bg-deep-forest-green hover:text-white'
-          }`}
-        >
-          <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-            {inCartQty > 0 ? 'check' : 'add'}
-          </span>
-          {!dish.is_available
-            ? 'Unavailable'
-            : !isEligible
-              ? 'Restricted'
-              : adding
-                ? 'Adding...'
+        {canRequestFamilyMixed ? (
+          <button
+            type="button"
+            onClick={() => onRequestMixedCart?.(dish)}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-[8px] font-label text-[12px] font-semibold bg-warning-container text-on-warning-container border border-soft-neutral-border hover:border-deep-forest-green transition-colors"
+          >
+            <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+              group_add
+            </span>
+            Allow for family
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={disabled || !dish.is_available || !isEligible || adding}
+            onClick={() => onAdd(dish.id)}
+            className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-[8px] font-label text-[12px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-deep-forest-green ${
+              !dish.is_available || !isEligible || disabled
+                ? 'bg-surface-container-high text-muted-gray-green cursor-not-allowed border border-soft-neutral-border'
                 : inCartQty > 0
-                  ? `In cart (${inCartQty})`
-                  : 'Add to cart'}
-        </button>
+                  ? 'bg-deep-forest-green text-white hover:bg-on-primary-container'
+                  : 'bg-primary-container text-on-primary-container border border-soft-neutral-border hover:bg-deep-forest-green hover:text-white'
+            }`}
+          >
+            <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+              {inCartQty > 0 ? 'check' : 'add'}
+            </span>
+            {!dish.is_available
+              ? 'Unavailable'
+              : !isEligible
+                ? 'Restricted'
+                : adding
+                  ? 'Adding...'
+                  : inCartQty > 0
+                    ? `In cart (${inCartQty})`
+                    : 'Add to cart'}
+          </button>
+        )}
       </footer>
     </article>
   );

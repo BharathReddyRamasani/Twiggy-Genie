@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { type OrderStatus, type OrderView } from '@twiggy/contracts';
+import { type OrderGroupView, type OrderStatus, type OrderView } from '@twiggy/contracts';
 import { LiveOrderStatus, type ConnectionState } from '../components/OrderTracking';
 import { Shell } from '../components/Shell';
 import { useAuth } from '../context/AuthContext';
@@ -10,14 +10,17 @@ export function OrdersPage() {
   const { token } = useAuth();
   const navigate = useNavigate();
   const [orders, setOrders] = useState<OrderView[]>([]);
+  const [groups, setGroups] = useState<OrderGroupView[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!token) return;
-    api
-      .listOrders(token)
-      .then(setOrders)
+    Promise.all([api.listOrderGroups(token).catch(() => []), api.listOrders(token)])
+      .then(([g, o]) => {
+        setGroups(g);
+        setOrders(o.filter((ord) => !ord.order_group_id));
+      })
       .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load orders.'))
       .finally(() => setLoading(false));
   }, [token]);
@@ -34,7 +37,7 @@ export function OrdersPage() {
           <div className="bg-surface-container border border-soft-neutral-border rounded-[12px] p-8 text-center text-muted-gray-green">
             Loading orders...
           </div>
-        ) : orders.length === 0 ? (
+        ) : groups.length === 0 && orders.length === 0 ? (
           <div className="bg-surface-container border border-soft-neutral-border rounded-[12px] p-10 text-center flex flex-col items-center gap-3">
             <span className="material-symbols-outlined text-[32px] text-outline">receipt_long</span>
             <p className="font-title text-[16px] font-semibold">No orders yet</p>
@@ -47,7 +50,68 @@ export function OrdersPage() {
             </button>
           </div>
         ) : (
-          orders.map((order) => (
+          <>
+            {groups.map((group) => (
+              <div
+                key={group.id}
+                className="bg-surface-container border border-soft-neutral-border rounded-[12px] p-5 flex flex-col gap-3"
+              >
+                <div className="flex items-start justify-between gap-4 flex-wrap">
+                  <div className="flex flex-col gap-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/orders/${group.id}`)}
+                        className="font-title text-[16px] font-semibold text-deep-forest-green hover:underline"
+                      >
+                        {group.restaurant_count > 1
+                          ? `Combined checkout (${group.restaurant_count} restaurants)`
+                          : group.orders[0]?.restaurant_name ?? 'Order'}
+                      </button>
+                      <span
+                        className={`font-label text-[11px] font-semibold px-2 py-0.5 rounded-[6px] ${
+                          group.status === 'CANCELLED'
+                            ? 'bg-error-container text-on-error-container'
+                            : group.status === 'DELIVERED'
+                              ? 'bg-success-container text-on-success-container'
+                              : 'bg-warning-container text-on-warning-container'
+                        }`}
+                      >
+                        {group.status}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[11px] text-muted-gray-green">
+                      Group {group.id.slice(0, 8)}… • {new Date(group.placed_at).toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[16px] font-medium tabular-nums text-deep-charcoal shrink-0">
+                    {group.total_formatted}
+                  </span>
+                </div>
+
+                <div className="flex flex-col gap-2 pt-2 border-t border-soft-neutral-border">
+                  {group.orders.map((child) => (
+                    <button
+                      key={child.id}
+                      type="button"
+                      onClick={() => navigate(`/orders/${child.id}`)}
+                      className="text-left bg-surface-container-low border border-soft-neutral-border rounded-[8px] px-3 py-2 hover:border-deep-forest-green flex items-center justify-between gap-3"
+                    >
+                      <div className="flex flex-col min-w-0">
+                        <span className="text-[13px] font-semibold text-deep-charcoal truncate">
+                          {child.restaurant_name} <span className="font-normal text-muted-gray-green">• {child.status}</span>
+                        </span>
+                        <span className="text-[12px] text-muted-gray-green truncate">
+                          {child.items.map((i) => `${i.quantity}× ${i.dish_name}`).join(', ')}
+                        </span>
+                      </div>
+                      <span className="font-mono text-[13px] shrink-0">{child.total_formatted}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+            {orders.map((order) => (
             <button
               key={order.id}
               type="button"
@@ -82,7 +146,7 @@ export function OrdersPage() {
                 {order.total_formatted}
               </span>
             </button>
-          ))
+            ))}</>
         )}
       </div>
     </Shell>
@@ -97,6 +161,7 @@ export function OrderDetailPage() {
   const justPlaced = Boolean((location.state as { justPlaced?: boolean } | null)?.justPlaced);
 
   const [order, setOrder] = useState<OrderView | null>(null);
+  const [group, setGroup] = useState<OrderGroupView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [connState, setConnState] = useState<ConnectionState>('reconnecting');
@@ -104,11 +169,20 @@ export function OrderDetailPage() {
   const loadOrder = async () => {
     if (!token || !id) return;
     try {
-      const o = await api.trackOrder(token, id);
-      setOrder(o);
-      setError(null);
-      if (o.status === 'DELIVERED') setConnState('completed');
-      else if (o.status === 'CANCELLED') setConnState('cancelled');
+      const res = await api.trackOrder(token, id);
+      if ('is_group' in res) {
+        setGroup(res);
+        setOrder(null);
+        setError(null);
+        if (res.status === 'DELIVERED') setConnState('completed');
+        else if (res.status === 'CANCELLED') setConnState('cancelled');
+      } else {
+        setOrder(res);
+        setGroup(null);
+        setError(null);
+        if (res.status === 'DELIVERED') setConnState('completed');
+        else if (res.status === 'CANCELLED') setConnState('cancelled');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load order.');
     }
@@ -158,7 +232,11 @@ export function OrderDetailPage() {
     setError(null);
     try {
       const updated = await api.cancelOrder(token, id, 'Cancelled by user from tracking page.');
-      setOrder(updated);
+      if ('is_group' in updated) {
+        setGroup(updated);
+      } else {
+        setOrder(updated);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Order could not be cancelled.');
     } finally {
@@ -177,6 +255,102 @@ export function OrderDetailPage() {
           <span className="material-symbols-outlined text-[16px]">arrow_back</span>
           All orders
         </button>
+
+        {justPlaced && group && (
+          <div className="bg-success-container border border-deep-forest-green/30 text-on-success-container rounded-[12px] p-4 flex items-center gap-3">
+            <span className="material-symbols-outlined text-[24px]" style={{ fontVariationSettings: "'FILL' 1" }}>
+              check_circle
+            </span>
+            <div>
+              <p className="font-title text-[15px] font-semibold">
+                Combined checkout placed ({group.restaurant_count} independent restaurant orders)!
+              </p>
+              <p className="text-[13px]">Each kitchen prepares and delivers independently with its own live status and ETA.</p>
+            </div>
+          </div>
+        )}
+
+        {group && (
+          <div className="bg-surface-container border border-soft-neutral-border rounded-[12px] p-6 flex flex-col gap-5">
+            <div className="flex items-start justify-between gap-3 flex-wrap">
+              <div>
+                <h2 className="font-headline text-[20px] font-bold text-deep-charcoal">
+                  Combined checkout ({group.restaurant_count} restaurants)
+                </h2>
+                <p className="font-mono text-[12px] text-muted-gray-green mt-0.5">
+                  Group ID: {group.id} • Total: {group.total_formatted}
+                </p>
+              </div>
+              <span
+                className={`font-label text-[12px] font-semibold px-3 py-1 rounded-[6px] ${
+                  group.status === 'CANCELLED'
+                    ? 'bg-error-container text-on-error-container'
+                    : 'bg-success-container text-on-success-container'
+                }`}
+              >
+                {group.status}
+              </span>
+            </div>
+
+            <div className="text-[13px] text-muted-gray-green">
+              Deliver to: {group.delivery_address}
+            </div>
+
+            <div className="flex flex-col gap-3">
+              {group.orders.map((child) => (
+                <div key={child.id} className="bg-surface-container-low border border-soft-neutral-border rounded-[10px] p-4 flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/orders/${child.id}`)}
+                      className="font-title text-[15px] font-semibold text-deep-forest-green hover:underline"
+                    >
+                      {child.restaurant_name}
+                    </button>
+                    <span className="font-label text-[11px] font-semibold px-2 py-0.5 rounded-[6px] bg-warning-container text-on-warning-container">
+                      {child.status}
+                    </span>
+                  </div>
+                  <div className="text-[12px] text-muted-gray-green">
+                    ETA: {child.eta_minutes} mins{child.eta_is_approximate ? ' (approx.)' : ''} • Order ID: <span className="font-mono">{child.id}</span>
+                  </div>
+                  <div className="flex flex-col gap-1 text-[13px]">
+                    {child.items.map((it) => (
+                      <div key={it.id} className="flex justify-between">
+                        <span>{it.quantity}× {it.dish_name}</span>
+                        <span className="font-mono tabular-nums">{it.line_total_formatted}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="flex items-center justify-between pt-1.5 border-t border-soft-neutral-border text-[13px] font-semibold">
+                    <span>Restaurant total</span>
+                    <span className="font-mono tabular-nums">{child.total_formatted}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-3 flex-wrap">
+              <button
+                type="button"
+                onClick={loadOrder}
+                className="border border-soft-neutral-border bg-warm-ivory px-3 py-2 rounded-[8px] font-label text-[12px] font-semibold text-deep-charcoal"
+              >
+                Refresh status
+              </button>
+              {(group.cancellable || group.partially_cancellable) && (
+                <button
+                  type="button"
+                  disabled={cancelling}
+                  onClick={handleCancel}
+                  className="border border-error text-error px-3 py-2 rounded-[8px] font-label text-[12px] font-semibold hover:bg-error-container disabled:opacity-50"
+                >
+                  {cancelling ? 'Cancelling...' : 'Cancel entire checkout'}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {justPlaced && order && (
           <div className="bg-success-container border border-deep-forest-green/30 text-on-success-container rounded-[12px] p-4 flex items-center gap-3">

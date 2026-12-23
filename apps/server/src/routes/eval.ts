@@ -21,13 +21,7 @@ export function registerEvalRoutes(
         rateLimit: {
           max: config.env.EVAL_TOKEN_RATE_LIMIT_PER_MIN,
           timeWindow: '1 minute',
-          keyGenerator: (req) => {
-            const xff = req.headers['x-forwarded-for'];
-            if (typeof xff === 'string' && xff.trim()) {
-              return xff.split(',')[0]!.trim();
-            }
-            return req.ip;
-          },
+          keyGenerator: (req) => req.ip,
           errorResponseBuilder: (_req, context) =>
             new DomainError(
               'RATE_LIMITED',

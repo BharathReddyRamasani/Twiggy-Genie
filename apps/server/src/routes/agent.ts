@@ -19,14 +19,17 @@ export function registerAgentRoutes(
 
   app.get('/api/agent/conversations', async (req) => {
     const auth = await authService.verifyRequest(req);
-    return repo.listConversations(auth.userId);
+    const list = await repo.listConversations(auth.userId);
+    // Strip raw confirmation tokens before returning conversation list to browser
+    return list.map(({ pending_confirmation_id: _omitted, ...safe }) => safe);
   });
 
   app.post('/api/agent/conversations', async (req, reply) => {
     const auth = await authService.verifyRequest(req);
     const body = (req.body ?? {}) as { title?: string };
     const conv = await repo.createConversation(auth.userId, body.title?.slice(0, 80) || 'New conversation');
-    return reply.code(201).send(conv);
+    const { pending_confirmation_id: _omitted, ...safe } = conv;
+    return reply.code(201).send(safe);
   });
 
   app.get('/api/agent/conversations/:id', async (req, reply) => {
@@ -43,6 +46,18 @@ export function registerAgentRoutes(
     return { conversation: safeConv, messages, tool_events: toolEvents };
   });
 
+  app.delete('/api/agent/conversations/:id', async (req, reply) => {
+    const auth = await authService.verifyRequest(req);
+    const { id } = req.params as { id: string };
+    const deleted = await repo.deleteConversation(auth.userId, id);
+    if (!deleted) {
+      return reply.code(404).send({
+        error: { code: 'CONVERSATION_NOT_FOUND', message: 'Conversation not found.' },
+      });
+    }
+    return { deleted: true, id };
+  });
+
   app.post('/api/agent/chat', async (req, reply) => {
     const auth = await authService.verifyRequest(req);
     const input = AgentChatRequestSchema.parse(req.body);
@@ -53,6 +68,7 @@ export function registerAgentRoutes(
       const result = await orchestrator.runTurn(auth, {
         conversationId: input.conversation_id,
         message: input.message,
+        pageContext: input.page_context,
       });
       return result;
     }
@@ -70,13 +86,26 @@ export function registerAgentRoutes(
     });
 
     const writeEvent = (event: string, data: unknown) => {
-      reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      if (!reply.raw.writableEnded) {
+        reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
     };
+
+    const abortController = new AbortController();
+    const onDisconnect = () => {
+      if (!reply.raw.writableEnded) abortController.abort();
+    };
+    req.raw.on('close', onDisconnect);
 
     try {
       const result = await orchestrator.runTurn(
         auth,
-        { conversationId: input.conversation_id, message: input.message },
+        {
+          conversationId: input.conversation_id,
+          message: input.message,
+          pageContext: input.page_context,
+          abortSignal: abortController.signal,
+        },
         {
           onState: (state) => writeEvent('state', { state }),
           onToolTrace: (trace) => writeEvent('tool_trace', trace),
@@ -95,11 +124,14 @@ export function registerAgentRoutes(
         usage: result.usage,
       });
     } catch (err) {
-      const code = isDomainError(err) ? err.code : 'AGENT_ERROR';
-      const message = isDomainError(err) ? err.message : 'Genie encountered an unexpected error.';
-      writeEvent('error', { code, message });
+      if (!abortController.signal.aborted) {
+        const code = isDomainError(err) ? err.code : 'AGENT_ERROR';
+        const message = isDomainError(err) ? err.message : 'Genie encountered an unexpected error.';
+        writeEvent('error', { code, message });
+      }
     } finally {
-      reply.raw.end();
+      req.raw.off('close', onDisconnect);
+      if (!reply.raw.writableEnded) reply.raw.end();
     }
   });
 }

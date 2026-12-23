@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { useGenie } from '../context/GenieContext';
 import { CartPanel } from './CartPanel';
+import { PersistentGenieDrawer } from './PersistentGenieDrawer';
 
 export function Shell({
   children,
@@ -12,13 +14,29 @@ export function Shell({
   showRightCart?: boolean;
   title?: string;
 }) {
-  const { profile, cart, llmConfigured, conflictState, clearConflict, addDishToCart, logout } = useAuth();
+  const {
+    profile,
+    cart,
+    llmConfigured,
+    conflictState,
+    clearConflict,
+    dietConflictState,
+    clearDietConflict,
+    allowMixedCartAndAdd,
+    cartNotice,
+    clearCartNotice,
+    addDishToCart,
+    updateProfile,
+    logout,
+  } = useAuth();
+  const { conversations, conversationId, busy: genieBusy, selectConversation, deleteConversation, startNewConversation } = useGenie();
+  const [confirmDeleteChatId, setConfirmDeleteChatId] = useState<string | null>(null);
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
   const navigate = useNavigate();
 
   const guardrailsLabel = profile
     ? [
-        profile.diet.charAt(0).toUpperCase() + profile.diet.slice(1),
+        `${profile.diet.charAt(0).toUpperCase() + profile.diet.slice(1)}${profile.diet_enforcement_mode === 'preference' ? ' (mixed OK)' : ''}`,
         ...profile.allergens.map((a) => `No ${a}`),
         profile.default_budget_paise ? `≤₹${Math.round(profile.default_budget_paise / 100)}` : null,
       ]
@@ -35,7 +53,11 @@ export function Shell({
 
   const handleReplaceCart = async () => {
     if (!conflictState) return;
-    await addDishToCart(conflictState.dishId, conflictState.quantity, true);
+    try {
+      await addDishToCart(conflictState.dishId, conflictState.quantity, true);
+    } catch {
+      clearConflict();
+    }
   };
 
   return (
@@ -65,8 +87,12 @@ export function Shell({
 
           <button
             type="button"
-            onClick={() => navigate('/', { state: { newChat: Date.now() } })}
-            className="w-full inline-flex items-center justify-center gap-2 bg-deep-forest-green text-white px-3 py-2 rounded-[8px] font-label text-[14px] font-semibold hover:bg-on-primary-container transition-colors"
+            disabled={genieBusy}
+            onClick={() => {
+              startNewConversation();
+              navigate('/');
+            }}
+            className="w-full inline-flex items-center justify-center gap-2 bg-deep-forest-green text-white px-3 py-2 rounded-[8px] font-label text-[14px] font-semibold hover:bg-on-primary-container transition-colors disabled:opacity-50"
           >
             <span className="material-symbols-outlined text-[18px]" aria-hidden="true">add</span>
             New conversation
@@ -93,16 +119,96 @@ export function Shell({
               </NavLink>
             ))}
           </nav>
+
+          {conversations.length > 0 && (
+            <div className="flex flex-col gap-1 pt-2 border-t border-soft-neutral-border">
+              <span className="px-2 font-label text-[11px] font-semibold text-muted-gray-green">
+                Recent chats
+              </span>
+              <div className="flex flex-col gap-0.5 max-h-36 overflow-y-auto">
+                {conversations.slice(0, 5).map((c) => (
+                  <div key={c.id} className="group flex items-center gap-1 rounded-[6px]">
+                    {confirmDeleteChatId === c.id ? (
+                      <div className="flex-1 flex items-center justify-between gap-1 px-2 py-1 bg-error-container text-on-error-container rounded-[6px] text-[11px]">
+                        <span className="truncate font-semibold">Delete chat?</span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await deleteConversation(c.id);
+                              setConfirmDeleteChatId(null);
+                            }}
+                            className="font-bold text-error hover:underline"
+                          >
+                            Yes
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteChatId(null)}
+                            className="text-muted-gray-green hover:underline"
+                          >
+                            No
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={genieBusy}
+                          onClick={async () => {
+                            await selectConversation(c.id);
+                            navigate('/');
+                          }}
+                          className={`flex-1 min-w-0 text-left px-2.5 py-1.5 rounded-[6px] text-[12px] truncate transition-colors ${
+                            c.id === conversationId
+                              ? 'bg-primary-container text-on-primary-container font-semibold'
+                              : 'text-outline hover:bg-surface-container hover:text-deep-charcoal'
+                          }`}
+                        >
+                          {c.title}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={genieBusy && c.id === conversationId}
+                          onClick={() => setConfirmDeleteChatId(c.id)}
+                          aria-label={`Delete conversation ${c.title}`}
+                          title="Delete conversation"
+                          className="p-1 rounded text-outline/60 hover:text-error hover:bg-error-container/40 shrink-0"
+                        >
+                          <span className="material-symbols-outlined text-[14px]">delete</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="pt-4 border-t border-soft-neutral-border flex flex-col gap-2">
-          <div className="bg-surface-container border border-soft-neutral-border rounded-[8px] p-2.5 flex flex-col gap-0.5">
+          <div className="bg-surface-container border border-soft-neutral-border rounded-[8px] p-2.5 flex flex-col gap-1">
             <span className="font-label text-[11px] font-semibold text-muted-gray-green">
               Active guardrails
             </span>
             <span className="font-label text-[12px] font-semibold text-on-success-container">
               {guardrailsLabel}
             </span>
+            {profile && profile.diet !== 'nonveg' && (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = profile.diet_enforcement_mode === 'preference' ? 'strict' : 'preference';
+                  void updateProfile({ diet_enforcement_mode: next }).catch(() => {});
+                }}
+                className="mt-1 text-left font-label text-[11px] font-semibold text-deep-forest-green hover:underline"
+              >
+                {profile.diet_enforcement_mode === 'preference'
+                  ? 'Switch back to strict mode'
+                  : 'Ordering for family? Allow mixed cart'}
+              </button>
+            )}
           </div>
           <div className="flex items-center justify-between gap-2 px-1">
             <div className="flex flex-col min-w-0">
@@ -166,7 +272,33 @@ export function Shell({
           </div>
         </header>
 
-        <main className="flex-1 min-w-0 flex flex-col">{children}</main>
+        <main className="flex-1 min-w-0 flex flex-col">
+          {profile?.diet_enforcement_mode === 'preference' && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="bg-warning-container text-on-warning-container border-b border-soft-neutral-border px-4 lg:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-[13px]"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="material-symbols-outlined text-[18px] shrink-0" aria-hidden="true">
+                  warning
+                </span>
+                <span>
+                  <strong>Preference mode active:</strong> your default <strong>{profile.diet}</strong> preference is relaxed for mixed carts.{' '}
+                  <strong>Allergen exclusions remain 100% strictly enforced.</strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void updateProfile({ diet_enforcement_mode: 'strict' }).catch(() => {})}
+                className="px-3 py-1 rounded-[8px] bg-surface-container border border-soft-neutral-border font-label text-[12px] font-semibold text-deep-forest-green hover:bg-primary-container transition-colors shrink-0"
+              >
+                Revert to strict
+              </button>
+            </div>
+          )}
+          {children}
+        </main>
       </div>
 
       {/* RIGHT LIVE CART — Desktop */}
@@ -217,32 +349,103 @@ export function Shell({
         <div className="fixed inset-0 z-50 bg-deep-charcoal/40 flex items-center justify-center p-4" role="dialog" aria-modal="true">
           <div className="bg-surface-container border border-soft-neutral-border rounded-[12px] p-6 max-w-md w-full flex flex-col gap-4">
             <h2 className="font-headline text-[18px] font-semibold text-deep-charcoal">
-              Replace cart items?
+              Switch restaurant cart?
             </h2>
             <p className="font-body text-[14px] text-muted-gray-green">
-              Your cart currently contains items from <strong>{conflictState.currentName}</strong>.
-              Twiggy supports one restaurant per order. Would you like to clear your current cart
-              and add from <strong>{conflictState.requestedName}</strong>?
+              Your active cart has{' '}
+              <strong>
+                {cart?.item_count ?? 0} item{(cart?.item_count ?? 0) === 1 ? '' : 's'} ({cart?.total_formatted ?? '₹0'})
+              </strong>{' '}
+              from <strong>{conflictState.currentName}</strong>. Switching to <strong>{conflictState.requestedName}</strong> will{' '}
+              <strong>save your {conflictState.currentName} cart</strong> so you can restore it anytime — no items are lost.
             </p>
-            <div className="flex items-center justify-end gap-2">
+            <p className="font-body text-[12px] text-deep-charcoal bg-surface-container-low border border-soft-neutral-border rounded-[8px] px-3 py-2">
+              Want items from both kitchens? Checkout your current order first, then place a second quick order from <strong>{conflictState.requestedName}</strong>.
+            </p>
+            <div className="flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={clearConflict}
-                className="px-4 py-2 rounded-[8px] border border-soft-neutral-border font-label text-[13px] font-semibold text-deep-charcoal hover:bg-surface-container-low"
+                className="px-3 py-2 rounded-[8px] border border-soft-neutral-border font-label text-[13px] font-semibold text-deep-charcoal hover:bg-surface-container-low"
               >
                 Keep current cart
               </button>
               <button
                 type="button"
-                onClick={handleReplaceCart}
-                className="px-4 py-2 rounded-[8px] bg-deep-forest-green text-white font-label text-[13px] font-semibold hover:bg-on-primary-container"
+                onClick={() => {
+                  clearConflict();
+                  navigate('/checkout');
+                }}
+                className="px-3 py-2 rounded-[8px] bg-warm-mango text-on-warm-mango font-label text-[13px] font-semibold hover:bg-tertiary-container"
               >
-                Replace cart
+                Checkout first
+              </button>
+              <button
+                type="button"
+                onClick={handleReplaceCart}
+                className="px-3 py-2 rounded-[8px] bg-deep-forest-green text-white font-label text-[13px] font-semibold hover:bg-on-primary-container"
+              >
+                Switch &amp; save current cart
               </button>
             </div>
           </div>
         </div>
       )}
+      {/* CART NOTICE BANNER (non-blocking errors like allergen/budget/closed) */}
+      {cartNotice && (
+        <div
+          role="alert"
+          className="fixed top-16 right-4 z-50 max-w-sm bg-error-container text-on-error-container border border-error/30 rounded-[10px] px-4 py-3 shadow-lg flex items-start justify-between gap-3 text-[13px]"
+        >
+          <span>{cartNotice}</span>
+          <button
+            type="button"
+            onClick={clearCartNotice}
+            aria-label="Dismiss alert"
+            className="text-on-error-container/80 hover:text-on-error-container shrink-0"
+          >
+            <span className="material-symbols-outlined text-[16px]">close</span>
+          </button>
+        </div>
+      )}
+
+      {/* EXPLICIT FAMILY / MIXED VEG & NON-VEG CART MODAL */}
+      {dietConflictState && (
+        <div className="fixed inset-0 z-50 bg-deep-charcoal/40 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="bg-surface-container border border-soft-neutral-border rounded-[12px] p-6 max-w-md w-full flex flex-col gap-4">
+            <h2 className="font-headline text-[18px] font-semibold text-deep-charcoal">
+              Allow mixed veg &amp; non-veg order?
+            </h2>
+            <p className="font-body text-[14px] text-muted-gray-green">
+              <strong>{dietConflictState.dishName}</strong> was blocked because your profile is currently set to strict{' '}
+              <strong>{profile?.diet}</strong> mode ({dietConflictState.reason})
+            </p>
+            <p className="font-body text-[13px] text-deep-charcoal bg-warning-container/60 border border-soft-neutral-border rounded-[8px] px-3 py-2">
+              Ordering for family members? Switching to <strong>Preference mode</strong> lets you mix veg and non-veg dishes in the same cart.{' '}
+              <strong>Your allergen exclusions{profile?.allergens.length ? ` (${profile.allergens.join(', ')})` : ''} stay 100% strictly enforced.</strong>
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={clearDietConflict}
+                className="px-4 py-2 rounded-[8px] border border-soft-neutral-border font-label text-[13px] font-semibold text-deep-charcoal hover:bg-surface-container-low"
+              >
+                Keep strict {profile?.diet}
+              </button>
+              <button
+                type="button"
+                onClick={() => void allowMixedCartAndAdd()}
+                className="px-4 py-2 rounded-[8px] bg-deep-forest-green text-white font-label text-[13px] font-semibold hover:bg-on-primary-container"
+              >
+                Allow mixed cart &amp; add
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PERSISTENT GLOBAL GENIE ASSISTANT DRAWER (hidden on `/`, visible everywhere else) */}
+      <PersistentGenieDrawer />
     </div>
   );
 }

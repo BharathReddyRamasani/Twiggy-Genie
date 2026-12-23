@@ -25,6 +25,7 @@
     "eval:run": "tsx evals/runner/run-evals.ts"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@types/node": "^22.15.0",
     "@types/pg": "^8.15.0",
     "supabase": "^3.7.0",

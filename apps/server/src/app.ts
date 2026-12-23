@@ -3,8 +3,22 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
 import { ZodError } from 'zod';
-import { PgCommerceRepository, SupabaseCommerceRepository } from '@twiggy/database';
-import { CommerceService, isDomainError, type Clock, type CommerceRepository } from '@twiggy/domain';
+import {
+  PgCommerceRepository,
+  PostgresPolicyAuditSink,
+  SupabaseCommerceRepository,
+  SupabasePolicyAuditSink,
+} from '@twiggy/database';
+import {
+  CommerceService,
+  DisabledWeatherProvider,
+  OpenWeatherProvider,
+  WeatherService,
+  isDomainError,
+  type Clock,
+  type CommerceRepository,
+  type PolicyAuditSink,
+} from '@twiggy/domain';
 import { GeminiLlmAdapter, type LlmAdapter } from './agent/llmAdapter.js';
 import { GenieOrchestrator } from './agent/orchestrator.js';
 import { AuthService } from './auth.js';
@@ -32,7 +46,13 @@ export interface BuiltServer {
 
 export async function buildServer(
   config: AppConfig,
-  overrides?: { repo?: CommerceRepository; llm?: LlmAdapter; clock?: Clock; authService?: AuthService }
+  overrides?: {
+    repo?: CommerceRepository;
+    llm?: LlmAdapter;
+    clock?: Clock;
+    authService?: AuthService;
+    policyAuditSink?: PolicyAuditSink;
+  }
 ): Promise<BuiltServer> {
   const app = Fastify({
     logger: {
@@ -52,7 +72,10 @@ export async function buildServer(
       const existing = req.headers['x-request-id'];
       return typeof existing === 'string' && existing.trim() ? existing.trim() : randomUUID();
     },
-    trustProxy: true,
+    trustProxy:
+      config.env.TRUST_PROXY_HOPS > 0
+        ? (_address: string, hop: number) => hop <= config.env.TRUST_PROXY_HOPS
+        : false,
   });
 
   await app.register(cors, {
@@ -149,21 +172,50 @@ export async function buildServer(
           config.env.SUPABASE_SERVICE_ROLE_KEY!
         ));
 
+  const onAuditError = (err: unknown, event: { trace_id: string; reason_code: string }) => {
+    app.log.error(
+      { err, traceId: event.trace_id, reasonCode: event.reason_code },
+      'Failed to persist policy audit event (authorization decision unchanged)'
+    );
+  };
+  const policyAuditSink: PolicyAuditSink | undefined =
+    overrides?.policyAuditSink ??
+    (repo instanceof PgCommerceRepository
+      ? new PostgresPolicyAuditSink(config.env.DATABASE_URL!, { onError: onAuditError })
+      : repo instanceof SupabaseCommerceRepository
+        ? new SupabasePolicyAuditSink(repo.client, { onError: onAuditError })
+        : undefined);
+
   const activeClock = overrides?.clock ?? config.commerceConfig.clock;
-  const commerce = new CommerceService(repo, {
-    ...config.commerceConfig,
-    clock: activeClock,
-  });
+  const commerce = new CommerceService(
+    repo,
+    {
+      ...config.commerceConfig,
+      clock: activeClock,
+    },
+    policyAuditSink
+  );
   const authService = overrides?.authService ?? new AuthService(config, repo);
   const llm: LlmAdapter =
     overrides?.llm ?? new GeminiLlmAdapter(config.env.GEMINI_API_KEY, config.env.GEMINI_MODEL);
+  const weatherService = new WeatherService(
+    config.env.WEATHER_PROVIDER === 'openweather' && config.env.WEATHER_API_KEY?.trim()
+      ? new OpenWeatherProvider(config.env.WEATHER_API_KEY.trim(), config.env.WEATHER_TIMEOUT_MS)
+      : new DisabledWeatherProvider()
+  );
   const orchestrator = new GenieOrchestrator(
     repo,
     llm,
     config.env.PUBLIC_MCP_URL,
     config.env.AGENT_MAX_TOOL_STEPS,
     config.env.AGENT_TIMEOUT_MS,
-    activeClock
+    activeClock,
+    weatherService,
+    {
+      authorize: (auth, input) => commerce.authorizeCheckoutBudget(auth, input, 'genie_chat'),
+      revoke: (auth) => commerce.revokePendingBudgetAuthorizations(auth),
+    },
+    config.env.CONFIRMATION_ENCRYPTION_KEY ?? config.env.SUPABASE_SERVICE_ROLE_KEY
   );
 
   // Health endpoint
@@ -178,6 +230,11 @@ export async function buildServer(
   }));
 
   const eventBus = new OrderEventBus();
+  if (config.dbMode === 'postgres' && config.env.NODE_ENV !== 'test' && config.env.DATABASE_URL) {
+    void eventBus.attachPostgres(config.env.DATABASE_URL, (err) => {
+      app.log.warn({ err }, 'PG LISTEN/NOTIFY SSE bridge degraded to in-process bus');
+    });
+  }
 
   const corsConfig = {
     allowedOrigins: config.allowedOrigins,
@@ -211,10 +268,14 @@ export async function buildServer(
     simulator,
     close: async () => {
       simulator.stop();
+      await eventBus.close();
       await mcp.closeAll();
       await app.close();
       if (repo instanceof PgCommerceRepository) {
         await repo.close();
+      }
+      if (policyAuditSink instanceof PostgresPolicyAuditSink) {
+        await policyAuditSink.close();
       }
     },
   };

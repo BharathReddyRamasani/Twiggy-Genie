@@ -2,6 +2,7 @@ import type {
   AgentState,
   Diet,
   Dish,
+  OrderGroupStatus,
   OrderStatus,
   OrderStatusEventView,
   Profile,
@@ -38,7 +39,7 @@ export interface StoredCart {
   id: string;
   user_id: string;
   restaurant_id: string | null;
-  status: 'active' | 'ordered' | 'cleared';
+  status: 'active' | 'saved' | 'ordered' | 'cleared';
   cart_version: number;
   subtotal_paise: number;
   delivery_fee_paise: number;
@@ -88,6 +89,7 @@ export interface StoredConfirmation {
 
 export interface StoredOrder {
   id: string;
+  order_group_id?: string | null;
   user_id: string;
   restaurant_id: string;
   restaurant_name_snapshot: string;
@@ -105,6 +107,99 @@ export interface StoredOrder {
   placed_at: string;
   updated_at: string;
 }
+
+export interface StoredOrderGroup {
+  id: string;
+  user_id: string;
+  status: OrderGroupStatus;
+  restaurant_count: number;
+  item_count: number;
+  subtotal_paise: number;
+  delivery_fee_paise: number;
+  tax_paise: number;
+  total_paise: number;
+  currency: string;
+  delivery_address_snapshot: string;
+  delivery_city_snapshot: string;
+  metadata: Record<string, unknown>;
+  placed_at: string;
+  updated_at: string;
+}
+
+export interface CheckoutConfirmationCartRef {
+  cart_id: string;
+  cart_version: number;
+  restaurant_id: string;
+  subtotal_paise: number;
+  delivery_fee_paise: number;
+  tax_paise: number;
+  total_paise: number;
+  eta_minutes: number;
+  eta_is_approximate: boolean;
+  items: Array<{
+    dish_id: string;
+    dish_name: string;
+    quantity: number;
+    unit_price_paise: number;
+  }>;
+}
+
+export interface StoredBudgetAuthorization {
+  id: string;
+  user_id: string;
+  token_hash: string;
+  basket_fingerprint: string;
+  cart_ids: string[];
+  profile_budget_paise_snapshot: number | null;
+  required_amount_paise: number;
+  authorized_budget_paise: number | null;
+  currency: string;
+  status: 'pending' | 'authorized' | 'consumed' | 'invalidated' | 'expired';
+  authorization_source: 'rest_ui' | 'genie_chat' | null;
+  conversation_id: string | null;
+  expires_at: string;
+  authorized_at: string | null;
+  consumed_at: string | null;
+  invalidated_at: string | null;
+  order_group_id: string | null;
+}
+
+export interface StoredCheckoutConfirmation {
+  id: string;
+  user_id: string;
+  token_hash: string;
+  cart_ids: string[];
+  cart_refs: CheckoutConfirmationCartRef[];
+  subtotal_paise: number;
+  delivery_fee_paise: number;
+  tax_paise: number;
+  total_paise: number;
+  delivery_address_snapshot: string;
+  delivery_city_snapshot: string;
+  requires_high_value_ack: boolean;
+  high_value_acknowledged: boolean;
+  budget_authorization_id?: string | null;
+  profile_policy_version?: number | null;
+  basket_revision?: string | null;
+  expires_at: string;
+  consumed_at: string | null;
+  invalidated_at: string | null;
+  order_group_id: string | null;
+}
+
+export type PlaceOrderGroupRpcResult =
+  | { ok: true; order_group: StoredOrderGroup; orders: StoredOrder[] }
+  | { ok: false; code: string; message: string; total_paise?: number; order_group_id?: string };
+
+export type CancelOrderGroupRpcResult =
+  | { ok: true; order_group: StoredOrderGroup; orders: StoredOrder[] }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      cancellable_orders?: Array<{ id: string; restaurant_name: string; status: OrderStatus }>;
+      non_cancellable_orders?: Array<{ id: string; restaurant_name: string; status: OrderStatus }>;
+    };
 
 export interface StoredOrderItem {
   id: string;
@@ -158,6 +253,7 @@ export interface CommerceRepository {
     delivery_lat: number | null;
     delivery_lng: number | null;
     diet: Diet;
+    diet_enforcement_mode?: 'strict' | 'preference';
     allergens: string[];
     default_budget_paise: number | null;
     is_eval_user?: boolean;
@@ -170,8 +266,12 @@ export interface CommerceRepository {
   getDishById(id: string): Promise<Dish | null>;
   getDishesByIds(ids: string[]): Promise<Dish[]>;
 
-  // Cart
+  // Cart (multi-restaurant active carts + legacy single-cart compatibility)
   getActiveCart(userId: string): Promise<StoredCart | null>;
+  listActiveCarts?(userId: string): Promise<StoredCart[]>;
+  getActiveCartForRestaurant?(userId: string, restaurantId: string): Promise<StoredCart | null>;
+  clearRestaurantCart?(userId: string, restaurantId: string): Promise<StoredCart | null>;
+  listSavedCarts(userId: string): Promise<Array<{ cart: StoredCart; item_count: number }>>;
   getCartItems(cartId: string): Promise<StoredCartItem[]>;
   createOrGetActiveCart(userId: string, restaurantId: string): Promise<StoredCart>;
   upsertCartItem(input: {
@@ -190,6 +290,32 @@ export interface CommerceRepository {
   removeCartItem(userId: string, itemId: string): Promise<StoredCart>;
   clearCart(userId: string): Promise<StoredCart | null>;
   replaceCartRestaurant(userId: string, newRestaurantId: string): Promise<StoredCart>;
+  restoreSavedCart?(
+    userId: string,
+    restaurantId: string
+  ): Promise<
+    | { ok: true; cart: StoredCart }
+    | { ok: false; code: string; message: string }
+  >;
+  reserveCartIdempotencyKey?(input: {
+    userId: string;
+    operation: string;
+    idempotencyKey: string;
+    requestFingerprint: string;
+  }): Promise<{ acquired: true } | { acquired: false; existing: { request_fingerprint: string; response_payload: unknown } }>;
+  releaseCartIdempotencyKey?(userId: string, operation: string, idempotencyKey: string): Promise<void>;
+  getCartIdempotencyRecord?(
+    userId: string,
+    operation: string,
+    idempotencyKey: string
+  ): Promise<{ request_fingerprint: string; response_payload: unknown } | null>;
+  saveCartIdempotencyRecord?(input: {
+    userId: string;
+    operation: string;
+    idempotencyKey: string;
+    requestFingerprint: string;
+    responsePayload: unknown;
+  }): Promise<{ inserted: boolean; existing?: { request_fingerprint: string; response_payload: unknown } }>;
   saveCartTotals(
     cartId: string,
     totals: {
@@ -201,12 +327,47 @@ export interface CommerceRepository {
     incrementVersion: boolean
   ): Promise<StoredCart>;
 
-  // Confirmations
+  // Confirmations & One-Time Budget Authorizations
   invalidateCartConfirmations(cartId: string): Promise<void>;
+  invalidateAllUserConfirmations?(userId: string): Promise<void>;
   createConfirmation(
     data: Omit<StoredConfirmation, 'id' | 'consumed_at' | 'invalidated_at' | 'order_id'>
   ): Promise<StoredConfirmation>;
   getConfirmationByHash(tokenHash: string): Promise<StoredConfirmation | null>;
+  createCheckoutConfirmation?(
+    data: Omit<StoredCheckoutConfirmation, 'id' | 'consumed_at' | 'invalidated_at' | 'order_group_id'> & {
+      ttl_seconds?: number;
+    }
+  ): Promise<StoredCheckoutConfirmation>;
+  getCheckoutConfirmationByHash?(tokenHash: string): Promise<StoredCheckoutConfirmation | null>;
+  createBudgetAuthorizationChallenge?(input: {
+    user_id: string;
+    token_hash: string;
+    basket_fingerprint: string;
+    cart_ids: string[];
+    profile_budget_paise_snapshot: number | null;
+    required_amount_paise: number;
+    conversation_id?: string | null;
+    ttl_seconds: number;
+  }): Promise<StoredBudgetAuthorization>;
+  getBudgetAuthorizationByHash?(tokenHash: string): Promise<StoredBudgetAuthorization | null>;
+  getBudgetAuthorizationById?(id: string): Promise<StoredBudgetAuthorization | null>;
+  findActiveAuthorizedBudget?(input: {
+    userId: string;
+    basketFingerprint: string;
+    profileBudgetPaise: number | null;
+  }): Promise<StoredBudgetAuthorization | null>;
+  authorizeBudgetChallenge?(input: {
+    userId: string;
+    tokenHash: string;
+    authorizedBudgetPaise: number;
+    source: 'rest_ui' | 'genie_chat';
+    conversationId?: string | null;
+  }): Promise<
+    | { ok: true; authorization: StoredBudgetAuthorization }
+    | { ok: false; code: string; message: string }
+  >;
+  invalidateUserBudgetAuthorizations?(userId: string): Promise<void>;
 
   // Orders (atomic RPCs)
   placeOrderFromConfirmation(input: {
@@ -216,6 +377,18 @@ export interface CommerceRepository {
     simulatorIntervalSeconds: number;
     withinOpenHours: boolean;
   }): Promise<PlaceOrderRpcResult>;
+  placeOrderGroupFromConfirmation?(input: {
+    userId: string;
+    tokenHash: string;
+    highValueAcknowledged: boolean;
+    simulatorIntervalSeconds: number;
+    openRestaurantIds: string[];
+  }): Promise<PlaceOrderGroupRpcResult>;
+  listOrderGroups?(userId: string, limit?: number): Promise<StoredOrderGroup[]>;
+  getOrderGroupById?(orderGroupId: string): Promise<StoredOrderGroup | null>;
+  getOrdersByGroupId?(orderGroupId: string): Promise<StoredOrder[]>;
+  updateOrderGroupStatus?(orderGroupId: string, status: OrderGroupStatus): Promise<void>;
+  cancelOrderGroup?(userId: string, orderGroupId: string, reason: string): Promise<CancelOrderGroupRpcResult>;
   listOrders(userId: string, limit?: number): Promise<StoredOrder[]>;
   getOrderById(orderId: string): Promise<StoredOrder | null>;
   getOrderItems(orderId: string): Promise<StoredOrderItem[]>;
@@ -227,6 +400,7 @@ export interface CommerceRepository {
   // Conversations & Agent traces
   listConversations(userId: string): Promise<StoredConversation[]>;
   getConversation(userId: string, conversationId: string): Promise<StoredConversation | null>;
+  deleteConversation(userId: string, conversationId: string): Promise<boolean>;
   createConversation(userId: string, title?: string): Promise<StoredConversation>;
   updateConversationState(
     userId: string,

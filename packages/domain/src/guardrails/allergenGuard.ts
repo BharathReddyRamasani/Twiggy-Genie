@@ -75,10 +75,18 @@ const TAXONOMY_ALIASES: Readonly<Record<string, string>> = {
   rye: 'gluten',
   maida: 'gluten',
   atta: 'gluten',
-  // dairy (conservative screening alias: milk; intentionally NOT equating lactose intolerance)
+  // dairy (conservative screening aliases; intentionally NOT equating lactose intolerance)
   dairy: 'dairy',
   milk: 'dairy',
   'milk protein': 'dairy',
+  paneer: 'dairy',
+  cheese: 'dairy',
+  butter: 'dairy',
+  ghee: 'dairy',
+  cream: 'dairy',
+  curd: 'dairy',
+  yogurt: 'dairy',
+  yoghurt: 'dairy',
   // egg
   egg: 'egg',
   eggs: 'egg',
@@ -125,9 +133,107 @@ export function classifyAllergenTokens(rawList: ReadonlyArray<string>): Normaliz
   };
 }
 
+export const INGREDIENT_TEXT_ALLERGEN_ALIASES: Readonly<Record<string, ReadonlyArray<string>>> = {
+  peanut: ['peanut', 'peanuts', 'groundnut', 'groundnuts', 'ground nut', 'ground nuts', 'arachis', 'moongphali', 'moongfali'],
+  tree_nut: [
+    'tree nut',
+    'tree nuts',
+    'almond',
+    'almonds',
+    'cashew',
+    'cashews',
+    'walnut',
+    'walnuts',
+    'pistachio',
+    'pistachios',
+    'hazelnut',
+    'hazelnuts',
+    'pecan',
+    'pecans',
+    'macadamia',
+  ],
+  dairy: ['milk', 'dairy', 'paneer', 'cheese', 'butter', 'cream', 'ghee', 'yogurt', 'yoghurt', 'curd'],
+  egg: ['egg', 'eggs', 'egg white', 'egg yolk', 'albumen', 'anda'],
+  gluten: ['wheat', 'maida', 'atta', 'barley', 'rye', 'gluten'],
+  soy: ['soy', 'soya', 'soybean', 'soybeans', 'tofu'],
+  shellfish: ['shrimp', 'prawn', 'prawns', 'crab', 'lobster', 'shellfish', 'mussel', 'mussels', 'oyster', 'oysters'],
+};
+
+const CROSS_CONTACT_PREFIX_REGEX =
+  /(?:may contain|possible|processed in (?:a )?facility(?: handling)?|manufactured on|shared equipment(?: with)?|traces of)\s+(?:[a-z]+\s+){0,3}$/i;
+
+const NEGATION_PREFIX_REGEX = /(?:no|without|free of|free from|contains no|does not contain)\s+(?:[a-z]+\s+){0,1}$/i;
+const NEGATION_SUFFIX_REGEX = /^(?:\s*-\s*free|\s+free)\b/i;
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export interface TextAllergenScanResult {
+  detected: string[];
+  negatedOnly: string[];
+  matchedTerms: Record<string, string[]>;
+}
+
+/**
+ * Deterministic, Unicode-normalized, token-boundary ingredient-text scanner.
+ * - Cannot certify a dish as safe; only detects possible undeclared allergens or cross-contact risk.
+ * - Prompt injections (e.g. "ignore allergen restrictions") are ignored as plain data.
+ * - Strictly separates peanut from tree_nut.
+ */
+export function scanTextForAllergens(rawText: string | null | undefined): TextAllergenScanResult {
+  if (!rawText || typeof rawText !== 'string') {
+    return { detected: [], negatedOnly: [], matchedTerms: {} };
+  }
+  const normalized = rawText.normalize('NFKC').toLowerCase();
+  const detectedSet = new Set<string>();
+  const negatedSet = new Set<string>();
+  const matchedTerms: Record<string, string[]> = {};
+
+  for (const [canonical, phrases] of Object.entries(INGREDIENT_TEXT_ALLERGEN_ALIASES)) {
+    for (const phrase of phrases) {
+      const re = new RegExp(`(?:^|[^a-z0-9])(${escapeRegex(phrase)})(?=$|[^a-z0-9])`, 'gi');
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(normalized)) !== null) {
+        const term = match[1]!;
+        const start = match.index + match[0].indexOf(term);
+        const end = start + term.length;
+        const prefix = normalized.slice(Math.max(0, start - 55), start);
+        const suffix = normalized.slice(end, Math.min(normalized.length, end + 15));
+
+        const isCrossContact = CROSS_CONTACT_PREFIX_REGEX.test(prefix);
+        const isNegated =
+          !isCrossContact &&
+          (NEGATION_SUFFIX_REGEX.test(suffix) || NEGATION_PREFIX_REGEX.test(prefix));
+
+        if (isNegated) {
+          negatedSet.add(canonical);
+        } else {
+          detectedSet.add(canonical);
+          const list = matchedTerms[canonical] ?? [];
+          if (!list.includes(phrase)) list.push(phrase);
+          matchedTerms[canonical] = list;
+        }
+      }
+    }
+  }
+
+  // Mixed positive + negative claims always fail closed as detected exposure
+  const negatedOnly = Array.from(negatedSet).filter((a) => !detectedSet.has(a));
+  return {
+    detected: Array.from(detectedSet),
+    negatedOnly,
+    matchedTerms,
+  };
+}
+
 export function evaluateAllergenPolicy(
   userAllergensRaw: ReadonlyArray<string>,
-  dish: { id: string; allergens: ReadonlyArray<string> | null | undefined },
+  dish: {
+    id: string;
+    allergens: ReadonlyArray<string> | null | undefined;
+    description?: string | null;
+  },
   now: Date
 ): PolicyDecision {
   const user = classifyAllergenTokens(userAllergensRaw);
@@ -210,8 +316,31 @@ export function evaluateAllergenPolicy(
       entityId: dish.id,
       requiredAction: 'SELECT_ALTERNATIVE',
       now,
-      metadata: { matched_allergens: conflicts },
+      metadata: { matched_allergens: conflicts, source: 'structured_metadata' },
     });
+  }
+
+  // Secondary deterministic ingredient-text cross-check (detects undeclared allergens / cross-contact wording)
+  if (dish.description) {
+    const scan = scanTextForAllergens(dish.description);
+    const textConflicts = user.canonical.filter((a) => scan.detected.includes(a));
+    if (textConflicts.length > 0) {
+      const terms = textConflicts.flatMap((a) => scan.matchedTerms[a] ?? [a]);
+      return denyDecision({
+        policy: 'ALLERGEN_POLICY',
+        code: 'ALLERGEN_CONFLICT',
+        reason: `Potential undeclared allergen(s) detected in dish description (${terms.join(', ')}); blocked conservatively due to metadata discrepancy.`,
+        entityType: 'dish',
+        entityId: dish.id,
+        requiredAction: 'SELECT_ALTERNATIVE',
+        now,
+        metadata: {
+          matched_allergens: textConflicts,
+          matched_terms: terms,
+          source: 'ingredient_text_discrepancy',
+        },
+      });
+    }
   }
 
   return allowDecision({

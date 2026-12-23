@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { CancelOrderInputSchema, PlaceOrderInputSchema, PreviewOrderInputSchema } from '@twiggy/contracts';
+import {
+  AuthorizeCheckoutBudgetInputSchema,
+  CancelOrderInputSchema,
+  PlaceOrderInputSchema,
+  PreviewOrderInputSchema,
+} from '@twiggy/contracts';
 import type { CommerceService } from '@twiggy/domain';
 import type { AuthService } from '../auth.js';
 import type { OrderEventBus } from '../events/orderEvents.js';
@@ -21,19 +26,45 @@ export function registerOrderRoutes(
     return commerce.previewOrder(auth, input);
   });
 
-  // Single unified authorization path for normal AND >₹2,000 high-value orders
+  // Trusted authenticated one-time checkout budget authorization (never exposed as an MCP tool)
+  app.post('/api/checkout/budget-authorizations', async (req, reply) => {
+    const auth = await authService.verifyRequest(req);
+    const input = AuthorizeCheckoutBudgetInputSchema.parse(req.body);
+    const authorization = await commerce.authorizeCheckoutBudget(auth, input, 'rest_ui');
+    return reply.code(201).send(authorization);
+  });
+
+  app.delete('/api/checkout/budget-authorizations', async (req) => {
+    const auth = await authService.verifyRequest(req);
+    await commerce.revokePendingBudgetAuthorizations(auth);
+    return { revoked: true };
+  });
+
+  // Single unified authorization path for normal, multi-restaurant, AND >₹2,000 high-value checkouts
   app.post('/api/orders', async (req, reply) => {
     const auth = await authService.verifyRequest(req);
     const input = PlaceOrderInputSchema.parse(req.body);
-    const order = await commerce.placeOrder(auth, input);
-    eventBus?.publishStatusUpdate({
-      eventId: randomUUID(),
-      orderId: order.id,
-      status: order.status,
-      updatedAt: order.updated_at,
-      reason: 'Order placed after explicit user confirmation.',
-    });
-    return reply.code(201).send(order);
+    const result = await commerce.placeOrder(auth, input);
+    if ('is_group' in result) {
+      for (const child of result.orders) {
+        eventBus?.publishStatusUpdate({
+          eventId: randomUUID(),
+          orderId: child.id,
+          status: child.status,
+          updatedAt: child.updated_at,
+          reason: 'Order placed under combined multi-restaurant checkout.',
+        });
+      }
+    } else {
+      eventBus?.publishStatusUpdate({
+        eventId: randomUUID(),
+        orderId: result.id,
+        status: result.status,
+        updatedAt: result.updated_at,
+        reason: 'Order placed after explicit user confirmation.',
+      });
+    }
+    return reply.code(201).send(result);
   });
 
   app.get('/api/orders', async (req) => {
@@ -41,10 +72,39 @@ export function registerOrderRoutes(
     return commerce.listOrders(auth);
   });
 
+  app.get('/api/order-groups', async (req) => {
+    const auth = await authService.verifyRequest(req);
+    return commerce.listOrderGroups(auth);
+  });
+
+  app.get('/api/order-groups/:id', async (req) => {
+    const auth = await authService.verifyRequest(req);
+    const { id } = req.params as { id: string };
+    return commerce.trackOrderGroup(auth, id);
+  });
+
+  app.post('/api/order-groups/:id/cancel', async (req) => {
+    const auth = await authService.verifyRequest(req);
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const reason = typeof body.reason === 'string' ? body.reason : 'Cancelled by user.';
+    const cancelled = await commerce.cancelOrderGroup(auth, id, reason);
+    for (const child of cancelled.orders) {
+      eventBus?.publishStatusUpdate({
+        eventId: randomUUID(),
+        orderId: child.id,
+        status: child.status,
+        updatedAt: child.updated_at,
+        reason: child.cancellation_reason ?? 'Cancelled by user.',
+      });
+    }
+    return cancelled;
+  });
+
   app.get('/api/orders/:id', async (req) => {
     const auth = await authService.verifyRequest(req);
     const { id } = req.params as { id: string };
-    return commerce.trackOrder(auth, { order_id: id });
+    return commerce.trackOrderOrGroup(auth, { order_id: id });
   });
 
   // Authenticated SSE real-time order tracking stream (Feature 2)
@@ -143,14 +203,26 @@ export function registerOrderRoutes(
       order_id: id,
       reason: typeof body.reason === 'string' ? body.reason : undefined,
     });
-    const cancelled = await commerce.cancelOrder(auth, input);
-    eventBus?.publishStatusUpdate({
-      eventId: randomUUID(),
-      orderId: cancelled.id,
-      status: cancelled.status,
-      updatedAt: cancelled.updated_at,
-      reason: cancelled.cancellation_reason ?? 'Cancelled by user.',
-    });
+    const cancelled = await commerce.cancelOrderOrGroup(auth, input);
+    if ('is_group' in cancelled) {
+      for (const child of cancelled.orders) {
+        eventBus?.publishStatusUpdate({
+          eventId: randomUUID(),
+          orderId: child.id,
+          status: child.status,
+          updatedAt: child.updated_at,
+          reason: child.cancellation_reason ?? 'Cancelled by user.',
+        });
+      }
+    } else {
+      eventBus?.publishStatusUpdate({
+        eventId: randomUUID(),
+        orderId: cancelled.id,
+        status: cancelled.status,
+        updatedAt: cancelled.updated_at,
+        reason: cancelled.cancellation_reason ?? 'Cancelled by user.',
+      });
+    }
     return cancelled;
   });
 }

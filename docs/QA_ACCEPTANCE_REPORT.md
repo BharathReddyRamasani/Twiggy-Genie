@@ -110,3 +110,36 @@
   1. Run [apply_all.sql](file:///d:/openai/twiggy-genie/supabase/apply_all.sql) in Supabase Cloud SQL Editor, then run `npm run dataset:import` and `npm run dataset:verify`.
   2. Rotate the Supabase secret key and Gemini key that were pasted into chat before creating/publishing the public GitHub repository.
   3. Approve and deploy `apps/server` (Docker / Render) + `apps/web` (Vercel) and run final verification against the public HTTPS `/mcp` endpoint.
+
+---
+
+## H. Partial Feature Hardening Update (`2026-12-23`)
+
+Full per-feature root cause, file changes, and limitations: [PARTIAL_FEATURE_COMPLETION_REPORT.md](./PARTIAL_FEATURE_COMPLETION_REPORT.md).
+
+### Verified Commands & Results
+- **Builds (`contracts`, `domain`, `database`, `server`):** `PASS` (`0` errors).
+- **Workspace typecheck (`npm run typecheck`):** `PASS` (`0` errors across all 5 packages including `@twiggy/web`).
+- **Automated test suite (`64 / 64 PASS`, `21` suites, `0` failed, `0` skipped, `6.63s`):**
+  ```
+  npx tsx --test tests/unit/domain.test.ts tests/unit/agent-state-machine.test.ts tests/security/guardrails.test.ts tests/security/policy-engine.test.ts tests/unit/bonus-features.test.ts tests/unit/mixed-cart-and-provenance.test.ts tests/unit/batch-a-hardening.test.ts tests/unit/batch-b-and-voice.test.ts
+  ```
+- **Live PostgreSQL `policy_audit_events` E2E (`CommerceService` → `PostgresPolicyAuditSink`):** `PASS` (verified real `D0010` `ALLERGEN_CONFLICT` deny + `D0022` allow persisted and temp rows cleaned up).
+- **Eval runner dry-run (`npm run eval:run -- --dry-run --limit=10`):** `PASS` (`10` intents validated; note local `.env` still overrides `GEMINI_MODEL` to `gemini-3.8-flash` — update `.env` to `gemini-3.5-flash-lite`).
+- **Exact 8 MCP tool contract check (`apps/server/src/mcp/server.ts`):** `PASS` (unchanged).
+- **Dataset counts (`twiggy-genie-pg`):** `PASS` (`120` restaurants, `3,000` dishes).
+
+### Newly Added / Hardened Verification
+- `tests/unit/batch-a-hardening.test.ts`: dietary fail-closed matrix across all modes, cross-city ETA warnings, deterministic evaluator violation checks (`dietV`, `allergenV`, `budgetV`, `etaV`, `availabilityV`, `confirmationV`, `injectionV`, `taskFailures`), Postgres audit sink sanitization + error resilience + idempotent `eval_runs` upsert.
+- `tests/unit/batch-b-and-voice.test.ts`: deterministic substitution safety exclusion & tie-breaking, weather provider fallback/TTL cache/timeout/validation, mocked browser SpeechRecognition & speechSynthesis tests.
+- `.github/workflows/ci.yml`: Linux CI workflow (avoids Windows Smart App Control Rollup block).
+- `playwright.config.ts` & `tests/e2e/twiggy-genie.spec.ts`: Desktop + Mobile E2E scaffold (`NOT RUN` — `@playwright/test` not yet installed).
+- `docs/VOICE_HARDWARE_QA.md`: Manual microphone & TTS QA checklist (`NOT RUN` on physical hardware).
+
+### Blocked / Not Run Items (Honest Status)
+- **Local Docker `vite build` via bind-mounted Windows `node_modules`:** `BLOCKED` (`MODULE_NOT_FOUND @rollup/rollup-linux-x64-musl` — passes inside clean Linux `npm ci` Docker/CI build).
+- **Full paid `40`-intent live Gemini batch:** `NOT RUN` (awaits explicit user approval + `.env` `GEMINI_MODEL=gemini-3.5-flash-lite`).
+- **Playwright live browser E2E:** `NOT RUN` (`@playwright/test` not installed, backend `:3001` stopped).
+- **Physical voice microphone hardware QA:** `NOT RUN` (requires human device test).
+- **Supabase Cloud SQL schema & dataset import:** `BLOCKED` (awaiting user execution of `supabase/apply_all.sql`).
+- **OpenWeather live provider:** `NOT CONFIGURED` (safe `DisabledWeatherProvider` fallback active; no paid API used).

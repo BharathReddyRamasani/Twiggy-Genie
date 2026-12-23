@@ -124,9 +124,11 @@ describe('Enterprise Guardrail Policy Engine — Complete Adversarial Suite', ()
     assert.equal(evaluateOrderTotalBudget({ totalPaise: 50000, explicitOrderTotalCapPaise: 50000, now: fixedNow }).allowed, true);
     assert.equal(evaluateOrderTotalBudget({ totalPaise: 50001, explicitOrderTotalCapPaise: 50000, now: fixedNow }).reason_code, 'BUDGET_LIMIT_EXCEEDED');
 
-    // Profile default budget enforced when no explicit cap overrides it
-    assert.equal(evaluateOrderTotalBudget({ totalPaise: 60000, profileDefaultBudgetPaise: 50000, now: fixedNow }).reason_code, 'BUDGET_LIMIT_EXCEEDED');
-    assert.equal(evaluateOrderTotalBudget({ totalPaise: 60000, profileDefaultBudgetPaise: 50000, profileBudgetOverrideConfirmed: true, now: fixedNow }).allowed, true);
+    // Profile default budget enforced; bare explicit higher cap CANNOT raise default; trusted one-time authorization CAN
+    assert.equal(evaluateOrderTotalBudget({ totalPaise: 60000, profileDefaultBudgetPaise: 50000, now: fixedNow }).reason_code, 'BUDGET_OVERRIDE_REQUIRED');
+    assert.equal(evaluateOrderTotalBudget({ totalPaise: 60000, profileDefaultBudgetPaise: 50000, explicitOrderTotalCapPaise: 70000, now: fixedNow }).reason_code, 'BUDGET_OVERRIDE_REQUIRED');
+    assert.equal(evaluateOrderTotalBudget({ totalPaise: 60000, profileDefaultBudgetPaise: 50000, authorizedOneTimeBudgetPaise: 60000, now: fixedNow }).allowed, true);
+    assert.equal(evaluateOrderTotalBudget({ totalPaise: 60001, profileDefaultBudgetPaise: 50000, authorizedOneTimeBudgetPaise: 60000, now: fixedNow }).reason_code, 'BUDGET_OVERRIDE_REQUIRED');
 
     // ₹2,000.00 (200000 paise) exact does NOT trigger; ₹2,000.01 (200001 paise) DOES trigger
     assert.equal(requiresHighValueAck(200000), false);

@@ -46,7 +46,7 @@ export function DiscoverPage() {
 
   useEffect(() => {
     void runSearch();
-  }, [token, city]);
+  }, [token, city, profile?.diet, profile?.diet_enforcement_mode, profile?.allergens.join(',')]);
 
   const handleAdd = async (dishId: string) => {
     setAddingDishId(dishId);
@@ -173,7 +173,7 @@ export function DiscoverPage() {
                       </span>
                     </div>
                     <p className="text-[13px] text-muted-gray-green">
-                      {r.cuisine} • ★ {r.rating.toFixed(1)} • {r.eta.label} • Hours: {r.hours.open_hours} IST
+                      {r.cuisine} • {r.rating !== null ? `★ ${r.rating.toFixed(1)}` : 'Unrated'} • {r.eta.label} • Hours: {r.hours.open_hours} IST
                       {r.excluded_count > 0 ? ` • ${r.excluded_count} dish(es) filtered out for safety/ETA` : ''}
                     </p>
                   </div>

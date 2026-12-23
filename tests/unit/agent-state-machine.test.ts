@@ -437,8 +437,14 @@ describe('Remote Streamable HTTP MCP + Genie Confirmation Gate (Real Dataset)', 
       assert.equal(closedBlocked.isError, true);
       assert.equal((closedBlocked.parsed as { error: { code: string } }).error.code, 'RESTAURANT_CLOSED');
 
-      // Verify HIGH_VALUE_ACK_REQUIRED does NOT consume confirmation_id and retry succeeds
+      // Verify saved ₹500 default budget blocks ₹2,401 preview with BUDGET_OVERRIDE_REQUIRED before HV ack test
       await mcp.callTool('add_to_cart', { dish_id: 'D0001', quantity: 7 }); // 7 * 343 = ₹2,401
+      const budgetBlocked = await mcp.callTool('preview_order', {});
+      assert.equal(budgetBlocked.isError, true);
+      assert.equal((budgetBlocked.parsed as { error: { code: string } }).error.code, 'BUDGET_OVERRIDE_REQUIRED');
+
+      // Raise profile budget to null (no default cap) to exercise independent ₹2,000 high-value ack flow
+      auth.profile = await repo.upsertProfile({ ...profile, default_budget_paise: null });
       const hvPrevRes = await mcp.callTool('preview_order', {});
       const hvPrev = hvPrevRes.parsed as { confirmation_id: string; requires_high_value_ack: boolean };
       assert.equal(hvPrev.requires_high_value_ack, true);

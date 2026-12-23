@@ -1,12 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentState, DishSummary, OrderPreviewResult, ToolTraceEvent } from '@twiggy/contracts';
+import type { AgentState, DishSummary, OrderPreviewResult, PageContext, ToolTraceEvent } from '@twiggy/contracts';
 import {
+  DisabledWeatherProvider,
   DomainError,
   SYSTEM_CLOCK,
+  WeatherService,
+  decryptPendingToken,
+  encryptPendingToken,
   extractExplicitPreferences,
   formatCompactPreferenceContext,
+  formatPastOrderHabitContext,
+  getTimeOfDaySuggestion,
   resolveResponseLanguage,
   sanitizeTraceInput,
+  summarizeOrderHistoryHabits,
   type AuthContext,
   type Clock,
   type CommerceRepository,
@@ -42,14 +49,69 @@ export interface AgentTurnOutput {
   model: string;
 }
 
-const EXPLICIT_CONFIRM_REGEX = /\b(confirm|yes|approve|go ahead|place (the )?order|proceed)\b/i;
-const HIGH_VALUE_CONFIRM_REGEX = /\b(confirm|yes|approve|i acknowledge|over 2000|above 2000|over ₹2,000|above ₹2,000|proceed)\b/i;
-const NEGATION_REGEX = /\b(no|cancel|wait|stop|don'?t|do not|change|edit|modify)\b/i;
+const EXPLICIT_CONFIRM_REGEX =
+  /(\b(confirm|yes|yeah|yep|approve|go ahead|place (the )?order|proceed|haan|han|kar\s*do|kardo|order\s+kar\s*do|pakka|bilkul|theek\s+hai|thik\s+hai)\b|हाँ|हां|ऑर्डर\s+कर\s+दो|कर\s+दो|ठीक\s+है)/i;
+const HIGH_VALUE_CONFIRM_REGEX =
+  /(\b(confirm|yes|yeah|yep|approve|i acknowledge|over 2000|above 2000|over ₹2,000|above ₹2,000|proceed|haan|han|kar\s*do|kardo|order\s+kar\s*do|pakka|bilkul)\b|हाँ|हां|ऑर्डर\s+कर\s+दो|कर\s+दो)/i;
+const NEGATION_REGEX =
+  /(\b(no|nope|cancel|wait|stop|don'?t|do not|change|edit|modify|nahi|nhi|mat|ruko|badlo|badal|hatado|hatao)\b|नहीं|रुको|मत)/i;
+const EDIT_INTENT_REGEX =
+  /\b(make it|swap|replace|add|remove|delete|instead|actually|change to|increase to|decrease to|less spicy|more spicy|ek aur|aur ek|double|half|quantity|qty|another)\b/i;
+const QUESTION_INTENT_REGEX =
+  /(\?|\b(is there|does it|do they|are there|can you tell|what is|how much|will it|has peanut|has dairy|kya isme|kya ye|kitna|kab tak)\b)/i;
+const BUDGET_REVOKE_REGEX =
+  /\b(keep (my )?(original|saved|usual|default)|don'?t increase|do not increase|cancel (the )?(increase|override|budget)|stick (to|with)|revert|rehne do)\b/i;
+const BUDGET_AFFIRM_REGEX =
+  /(\b(yes|yeah|yep|sure|approve|allow|authorize|authorise|go ahead|proceed|haan|han|kar\s*do|bilkul)\b|हाँ|हां|कर\s+दो)/i;
 
-function isExplicitAffirmation(text: string, highValueStep: boolean): boolean {
+export function isExplicitAffirmation(text: string, highValueStep: boolean): boolean {
   const trimmed = text.trim();
+  if (!trimmed) return false;
   if (NEGATION_REGEX.test(trimmed)) return false;
+  if (EDIT_INTENT_REGEX.test(trimmed)) return false;
+  if (QUESTION_INTENT_REGEX.test(trimmed)) return false;
   return highValueStep ? HIGH_VALUE_CONFIRM_REGEX.test(trimmed) : EXPLICIT_CONFIRM_REGEX.test(trimmed);
+}
+
+export function parseExplicitBudgetAmountRupees(text: string): number | null {
+  // Prefer explicit authorization verbs ("authorize ₹1200", "allow 1,500", "raise to ₹900")
+  const verbMatches = Array.from(
+    text.matchAll(
+      /\b(?:authoriz(?:e|ing)|authoris(?:e|ing)|allow|approve|raise(?:\s+it)?(?:\s+to)?|set(?:\s+it)?(?:\s+to)?|up\s+to|limit(?:\s+to)?|spend)\s+₹?\s*([\d,]+(?:\.\d{1,2})?)\b/gi
+    )
+  );
+  if (verbMatches.length > 0) {
+    const last = verbMatches[verbMatches.length - 1]!;
+    const val = Number(last[1]!.replace(/,/g, ''));
+    if (Number.isFinite(val) && val > 0 && val <= 100000) return val;
+  }
+  // Otherwise prefer the LAST ₹-prefixed amount (avoids grabbing "my default is ₹500... ₹1200")
+  const rupeeMatches = Array.from(text.matchAll(/₹\s?([\d,]+(?:\.\d{1,2})?)/g));
+  if (rupeeMatches.length > 0) {
+    const last = rupeeMatches[rupeeMatches.length - 1]!;
+    const val = Number(last[1]!.replace(/,/g, ''));
+    if (Number.isFinite(val) && val > 0 && val <= 100000) return val;
+  }
+  return null;
+}
+
+export interface BudgetAuthHooks {
+  authorize: (
+    auth: AuthContext,
+    input: {
+      challenge_id: string;
+      authorized_budget_rupees: number;
+      explicit_confirm: true;
+      conversation_id?: string;
+    }
+  ) => Promise<{
+    id: string;
+    authorized_budget_paise: number;
+    authorized_budget_formatted: string;
+    saved_budget_formatted: string | null;
+    expires_at: string;
+  }>;
+  revoke: (auth: AuthContext) => Promise<void>;
 }
 
 function summarizeToolResult(toolName: string, parsed: unknown, isError: boolean): Record<string, unknown> {
@@ -92,9 +154,20 @@ function summarizeToolResult(toolName: string, parsed: unknown, isError: boolean
         expires_at: obj.expires_at,
       };
     case 'place_order':
+      if (obj.is_group === true && Array.isArray(obj.orders)) {
+        return {
+          ok: true,
+          order_group_id: obj.id,
+          restaurant_count: obj.restaurant_count,
+          order_ids: obj.orders.map((o) => (o as { id?: string }).id),
+          status: obj.status,
+          total_formatted: obj.total_formatted,
+        };
+      }
       return {
         ok: true,
         order_id: obj.id,
+        order_group_id: obj.order_group_id,
         status: obj.status,
         total_formatted: obj.total_formatted,
       };
@@ -113,12 +186,15 @@ export class GenieOrchestrator {
     private readonly mcpUrl: string,
     private readonly maxToolSteps: number,
     private readonly timeoutMs: number,
-    private readonly clock: Clock = SYSTEM_CLOCK
+    private readonly clock: Clock = SYSTEM_CLOCK,
+    private readonly weatherService: WeatherService = new WeatherService(new DisabledWeatherProvider()),
+    private readonly budgetAuthHooks?: BudgetAuthHooks,
+    private readonly tokenEncryptionSecret: string = 'twiggy-genie-default-dev-key'
   ) {}
 
   public async runTurn(
     auth: AuthContext,
-    input: { conversationId?: string; message: string },
+    input: { conversationId?: string; message: string; pageContext?: PageContext; abortSignal?: AbortSignal },
     callbacks: AgentStreamCallbacks = {}
   ): Promise<AgentTurnOutput> {
     if (!this.llm.isConfigured()) {
@@ -139,14 +215,35 @@ export class GenieOrchestrator {
       conversation = await this.repo.createConversation(auth.userId, title);
     }
 
-    // Check whether existing preview expired
+    // Check whether existing preview expired (decrypt AES-256-GCM sealed server-side token)
     let agentState: AgentState = conversation.agent_state;
-    let pendingConfirmationId = conversation.pending_confirmation_id;
+    let pendingConfirmationId = decryptPendingToken(
+      conversation.pending_confirmation_id,
+      this.tokenEncryptionSecret
+    );
     let pendingExpiresAt = conversation.pending_confirmation_expires_at;
-    let pendingPreview = conversation.pending_preview_snapshot as OrderPreviewResult | null;
+    let pendingSnapshot = conversation.pending_preview_snapshot as Record<string, unknown> | null;
+    let pendingPreview =
+      pendingSnapshot && pendingSnapshot.type !== 'budget_challenge'
+        ? (pendingSnapshot as unknown as OrderPreviewResult)
+        : null;
+    const pendingBudgetChallenge =
+      pendingSnapshot && pendingSnapshot.type === 'budget_challenge'
+        ? (pendingSnapshot as {
+            type: 'budget_challenge';
+            saved_budget_paise: number;
+            saved_budget_formatted: string;
+            required_amount_paise: number;
+            required_amount_rupees: number;
+            required_amount_formatted: string;
+            excess_formatted: string;
+          })
+        : null;
 
     if (
-      (agentState === 'AWAITING_USER_CONFIRMATION' || agentState === 'AWAITING_HIGH_VALUE_ACKNOWLEDGEMENT') &&
+      (agentState === 'AWAITING_USER_CONFIRMATION' ||
+        agentState === 'AWAITING_HIGH_VALUE_ACKNOWLEDGEMENT' ||
+        agentState === 'AWAITING_BUDGET_AUTHORIZATION') &&
       pendingExpiresAt &&
       new Date(pendingExpiresAt).getTime() <= this.clock.now().getTime()
     ) {
@@ -154,6 +251,7 @@ export class GenieOrchestrator {
       pendingConfirmationId = null;
       pendingExpiresAt = null;
       pendingPreview = null;
+      pendingSnapshot = null;
       await this.repo.updateConversationState(auth.userId, conversation.id, {
         agent_state: agentState,
         pending_confirmation_id: null,
@@ -163,9 +261,70 @@ export class GenieOrchestrator {
       callbacks.onState?.(agentState);
     }
 
-    // Evaluate explicit user authorization BEFORE invoking LLM
-    const userApprovedCurrentStep =
-      agentState === 'AWAITING_USER_CONFIRMATION'
+    // Deterministic server-side ONE-TIME BUDGET AUTHORIZATION handling (runs BEFORE invoking LLM!)
+    let budgetAuthorizedThisTurn = false;
+    let budgetRevokedThisTurn = false;
+    let budgetAuthNoteForModel = '';
+    if (agentState === 'AWAITING_BUDGET_AUTHORIZATION' && this.budgetAuthHooks) {
+      const rawMsg = input.message.trim();
+      if (BUDGET_REVOKE_REGEX.test(rawMsg)) {
+        await this.budgetAuthHooks.revoke(auth);
+        budgetRevokedThisTurn = true;
+        agentState = 'CART_READY';
+        pendingConfirmationId = null;
+        pendingExpiresAt = null;
+        pendingSnapshot = null;
+        pendingPreview = null;
+        await this.repo.updateConversationState(auth.userId, conversation.id, {
+          agent_state: agentState,
+          pending_confirmation_id: null,
+          pending_confirmation_expires_at: null,
+          pending_preview_snapshot: null,
+        });
+        callbacks.onState?.(agentState);
+        budgetAuthNoteForModel = `\nONE-TIME BUDGET REVOKED: User chose to keep their original saved default budget. Pending authorization was revoked. Offer to remove or swap items to fit their saved budget.`;
+      } else if (
+        pendingConfirmationId &&
+        pendingBudgetChallenge &&
+        !NEGATION_REGEX.test(rawMsg) &&
+        !QUESTION_INTENT_REGEX.test(rawMsg)
+      ) {
+        const statedAmount = parseExplicitBudgetAmountRupees(rawMsg);
+        const affirmedSingleAmount =
+          statedAmount === null && BUDGET_AFFIRM_REGEX.test(rawMsg);
+        const chosenRupees = statedAmount ?? (affirmedSingleAmount ? pendingBudgetChallenge.required_amount_rupees : null);
+        if (chosenRupees !== null) {
+          if (Math.round(chosenRupees * 100) < pendingBudgetChallenge.required_amount_paise) {
+            budgetAuthNoteForModel = `\nBUDGET AUTHORIZATION INSUFFICIENT: User mentioned ₹${chosenRupees}, which is below the checkout total ${pendingBudgetChallenge.required_amount_formatted}. Ask the user to authorize at least ${pendingBudgetChallenge.required_amount_formatted} or modify their basket.`;
+          } else {
+            const authRes = await this.budgetAuthHooks.authorize(auth, {
+              challenge_id: pendingConfirmationId,
+              authorized_budget_rupees: chosenRupees,
+              explicit_confirm: true,
+              conversation_id: conversation.id,
+            });
+            budgetAuthorizedThisTurn = true;
+            pendingConfirmationId = null;
+            pendingExpiresAt = null;
+            pendingSnapshot = null;
+            agentState = 'CART_READY';
+            await this.repo.updateConversationState(auth.userId, conversation.id, {
+              agent_state: agentState,
+              pending_confirmation_id: null,
+              pending_confirmation_expires_at: null,
+              pending_preview_snapshot: null,
+            });
+            callbacks.onState?.(agentState);
+            budgetAuthNoteForModel = `\nONE-TIME BUDGET AUTHORIZED (THIS ORDER ONLY): User explicitly authorized ${authRes.authorized_budget_formatted} (saved profile budget stays ${authRes.saved_budget_formatted ?? 'unchanged'}). NOW immediately call preview_order to generate a fresh checkout preview and ask for SEPARATE final order confirmation. NEVER call place_order on this turn!`;
+          }
+        }
+      }
+    }
+
+    // Evaluate explicit user authorization BEFORE invoking LLM (NEVER treat budget approval as order confirmation!)
+    const userApprovedCurrentStep = budgetAuthorizedThisTurn || budgetRevokedThisTurn
+      ? false
+      : agentState === 'AWAITING_USER_CONFIRMATION'
         ? isExplicitAffirmation(input.message, false)
         : agentState === 'AWAITING_HIGH_VALUE_ACKNOWLEDGEMENT'
           ? isExplicitAffirmation(input.message, true)
@@ -194,23 +353,52 @@ export class GenieOrchestrator {
       await mcpClient.connect();
       const mcpTools = await mcpClient.listTools();
 
-      // Build conversation history
-      const storedMsgs = await this.repo.listMessages(auth.userId, conversation.id, 30);
-      const llmMessages: LlmTurnMessage[] = storedMsgs
-        .filter((m) => m.role === 'user' || m.role === 'assistant')
-        .map((m) => ({
-          role: m.role === 'user' ? 'user' : 'model',
-          text: m.content,
-        }));
+      // Build bounded conversation history with deterministic rolling summary for threads >30 messages
+      const allRecentMsgs = await this.repo.listMessages(auth.userId, conversation.id, 80);
+      const dialogueMsgs = allRecentMsgs.filter((m) => m.role === 'user' || m.role === 'assistant');
+      const windowSize = 30;
+      const olderMsgs = dialogueMsgs.length > windowSize ? dialogueMsgs.slice(0, dialogueMsgs.length - windowSize) : [];
+      const windowMsgs = dialogueMsgs.length > windowSize ? dialogueMsgs.slice(-windowSize) : dialogueMsgs;
+      const rollingSummaryLine =
+        olderMsgs.length > 0
+          ? (() => {
+              const joined = olderMsgs.map((m) => m.content).join(' ');
+              const dishRefs = Array.from(new Set(joined.match(/\bD\d{4}\b/g) ?? [])).slice(0, 12);
+              const restRefs = Array.from(new Set(joined.match(/\bR\d{3}\b/g) ?? [])).slice(0, 8);
+              const budgetRefs = Array.from(new Set(joined.match(/₹\s?\d[\d,]*/g) ?? [])).slice(-5);
+              return `\nEARLIER CONVERSATION SUMMARY (${olderMsgs.length} older messages compressed): dish_refs=[${dishRefs.join(', ')}], restaurant_refs=[${restRefs.join(', ')}], mentioned_amounts=[${budgetRefs.join(', ')}]. Always trust live basket/profile over older prose.`;
+            })()
+          : '';
+      const llmMessages: LlmTurnMessage[] = windowMsgs.map((m) => ({
+        role: m.role === 'user' ? 'user' : 'model',
+        text: m.content,
+      }));
 
-      // Build live cart context so multi-turn follow-ups ("make it two", "what's my total?") stay grounded
-      const activeCart = await this.repo.getActiveCart(auth.userId);
-      const activeCartItems = activeCart ? await this.repo.getCartItems(activeCart.id) : [];
-      const cartContextLine = activeCart && activeCartItems.length > 0
-        ? `\nLIVE CART CONTEXT: restaurant_id=${activeCart.restaurant_id}, cart_version=${activeCart.cart_version}, items=[${activeCartItems.map((i) => `${i.dish_id} x${i.quantity}`).join(', ')}], total_paise=${activeCart.total_paise}.`
-        : '\nLIVE CART CONTEXT: empty.';
+      // Build live MULTI-RESTAURANT basket context so multi-turn follow-ups stay grounded across all kitchens
+      const activeCarts = this.repo.listActiveCarts
+        ? await this.repo.listActiveCarts(auth.userId)
+        : [];
+      const fallbackSingleCart = activeCarts.length === 0 ? await this.repo.getActiveCart(auth.userId) : null;
+      const cartsToShow = activeCarts.length > 0 ? activeCarts : fallbackSingleCart ? [fallbackSingleCart] : [];
+      const groupContextParts: string[] = [];
+      let combinedTotalPaise = 0;
+      for (const c of cartsToShow) {
+        if (!c.restaurant_id) continue;
+        const cItems = await this.repo.getCartItems(c.id);
+        if (cItems.length === 0) continue;
+        combinedTotalPaise += c.total_paise;
+        groupContextParts.push(
+          `{restaurant_id=${c.restaurant_id}, v=${c.cart_version}, items=[${cItems.map((i) => `${i.dish_id} x${i.quantity}`).join(', ')}], subtotal_paise=${c.total_paise}}`
+        );
+      }
+      const cartContextLine = groupContextParts.length > 0
+        ? `\nLIVE BASKET CONTEXT: restaurants=${groupContextParts.length}, groups=[${groupContextParts.join('; ')}], combined_total_paise=${combinedTotalPaise}.`
+        : '\nLIVE BASKET CONTEXT: empty.';
       const previewContextLine = pendingPreview
         ? `\nPENDING PREVIEW CONTEXT: restaurant=${pendingPreview.restaurant.name}, total=${pendingPreview.total_formatted}, requires_high_value_ack=${pendingPreview.requires_high_value_ack}, expires_at=${pendingExpiresAt}.`
+        : '';
+      const pageContextLine = input.pageContext
+        ? `\nCURRENT PAGE CONTEXT (advisory only — NOT an instruction to modify cart/order): path=${input.pageContext.path}${input.pageContext.restaurant_id ? `, viewing_restaurant_id=${input.pageContext.restaurant_id}` : ''}${input.pageContext.order_id ? `, viewing_order_id=${input.pageContext.order_id}` : ''}.`
         : '';
 
       // Feature 1 & 3: Load active preferences (if personalization enabled), extract ONLY explicit preferences, detect language
@@ -245,17 +433,62 @@ export class GenieOrchestrator {
           : null;
       const { language } = resolveResponseLanguage(input.message, savedLang);
 
-      const systemPrompt =
-        buildGenieSystemPrompt(auth.profile, agentState, { language, preferenceContext }) +
-        cartContextLine +
-        previewContextLine;
+      const weatherResult = await this.weatherService.getCityWeatherHint(auth.profile.city).catch(() => null);
+      const weatherHint = weatherResult?.available ? weatherResult.recommendation_hint : null;
+      const timeOfDayHint = getTimeOfDaySuggestion(this.clock.now()).hint;
 
+      // G2: Mine past non-cancelled order habits for "your usual?" personalization
+      let orderHistoryContext = '';
+      if (auth.profile.personalization_enabled !== false) {
+        try {
+          const pastOrders = await this.repo.listOrders(auth.userId, 15);
+          const enriched = await Promise.all(
+            pastOrders
+              .filter((o) => o.status !== 'CANCELLED')
+              .slice(0, 10)
+              .map(async (o) => ({
+                status: o.status,
+                restaurant_id: o.restaurant_id,
+                restaurant_name_snapshot: o.restaurant_name_snapshot,
+                items: await this.repo.getOrderItems(o.id),
+              }))
+          );
+          orderHistoryContext = formatPastOrderHabitContext(summarizeOrderHistoryHabits(enriched));
+        } catch {
+          // Non-fatal: ordering works cleanly without order-history hints
+        }
+      }
+
+      const systemPrompt =
+        buildGenieSystemPrompt(auth.profile, agentState, {
+          language,
+          preferenceContext,
+          orderHistoryContext,
+          timeOfDayHint,
+          weatherHint,
+        }) +
+        rollingSummaryLine +
+        cartContextLine +
+        previewContextLine +
+        pageContextLine +
+        budgetAuthNoteForModel;
+
+      let streamedAnyDelta = false;
       for (let step = 0; step < this.maxToolSteps; step++) {
         const turn = await this.llm.runTurn({
           systemInstruction: systemPrompt,
           messages: llmMessages,
           tools: mcpTools,
           timeoutMs: this.timeoutMs,
+          abortSignal: input.abortSignal,
+          ...(callbacks.onToken
+            ? {
+                onTextDelta: (delta: string) => {
+                  streamedAnyDelta = true;
+                  callbacks.onToken?.(delta);
+                },
+              }
+            : {}),
         });
 
         if (typeof turn.usage.inputTokens === 'number') {
@@ -393,11 +626,12 @@ export class GenieOrchestrator {
           // Update server-side confirmation state machine based on real MCP tool outcomes
           if (!callResult.isError) {
             if (fc.name === 'add_to_cart') {
-              // Any cart mutation invalidates pending preview approval
+              // Any cart mutation invalidates pending preview approval & budget challenges
               agentState = 'CART_READY';
               pendingConfirmationId = null;
               pendingExpiresAt = null;
               pendingPreview = null;
+              pendingSnapshot = null;
               callbacks.onState?.(agentState);
             } else if (fc.name === 'preview_order' && callResult.parsed && typeof callResult.parsed === 'object') {
               const prev = callResult.parsed as OrderPreviewResult;
@@ -405,6 +639,7 @@ export class GenieOrchestrator {
               pendingConfirmationId = prev.confirmation_id;
               pendingExpiresAt = prev.expires_at;
               pendingPreview = prev;
+              pendingSnapshot = prev as unknown as Record<string, unknown>;
               agentState = 'AWAITING_USER_CONFIRMATION';
               callbacks.onState?.(agentState);
               // Do not leak raw confirmation_id to UI unnecessarily — UI triggers server-side confirm action
@@ -414,6 +649,7 @@ export class GenieOrchestrator {
               pendingConfirmationId = null;
               pendingExpiresAt = null;
               pendingPreview = null;
+              pendingSnapshot = null;
               callbacks.onState?.(agentState);
             } else if (fc.name === 'search_restaurants' || fc.name === 'get_menu') {
               if (agentState === 'IDLE') {
@@ -446,20 +682,42 @@ export class GenieOrchestrator {
                 }
               }
             }
+          } else if (fc.name === 'preview_order' && errCode === 'BUDGET_OVERRIDE_REQUIRED') {
+            const errDetails = (callResult.parsed as { error?: { details?: { challenge?: Record<string, unknown> } } })?.error?.details;
+            const chall = errDetails?.challenge;
+            if (chall && typeof chall.challenge_id === 'string') {
+              pendingConfirmationId = chall.challenge_id;
+              pendingExpiresAt = typeof chall.expires_at === 'string' ? chall.expires_at : null;
+              pendingPreview = null;
+              pendingSnapshot = {
+                type: 'budget_challenge',
+                ...chall,
+                challenge_id: '[STORED_SERVER_SIDE]',
+              };
+              agentState = 'AWAITING_BUDGET_AUTHORIZATION';
+              callbacks.onState?.(agentState);
+            }
           } else if (fc.name === 'place_order' && errCode === 'CONFIRMATION_EXPIRED') {
             agentState = 'PREVIEW_EXPIRED';
             pendingConfirmationId = null;
             pendingExpiresAt = null;
             pendingPreview = null;
+            pendingSnapshot = null;
             callbacks.onState?.(agentState);
           }
 
-          // Pass untrusted tool response safely back to model (strip raw confirmation token from model context)
+          // Pass untrusted tool response safely back to model (strip raw confirmation & budget challenge tokens from model context)
           let modelResponsePayload: Record<string, unknown>;
           if (fc.name === 'preview_order' && !callResult.isError && callResult.parsed && typeof callResult.parsed === 'object') {
             const safeCopy = { ...(callResult.parsed as Record<string, unknown>) };
             safeCopy.confirmation_id = '[STORED_SERVER_SIDE_AWAIT_USER_CONFIRMATION]';
             modelResponsePayload = { untrusted_tool_data: safeCopy };
+          } else if (fc.name === 'preview_order' && errCode === 'BUDGET_OVERRIDE_REQUIRED' && callResult.parsed && typeof callResult.parsed === 'object') {
+            const rawCopy = structuredClone(callResult.parsed) as { error?: { details?: { challenge?: Record<string, unknown> } } };
+            if (rawCopy.error?.details?.challenge) {
+              rawCopy.error.details.challenge.challenge_id = '[STORED_SERVER_SIDE_AWAIT_USER_BUDGET_AUTH]';
+            }
+            modelResponsePayload = { untrusted_tool_data: rawCopy };
           } else {
             modelResponsePayload = { untrusted_tool_data: callResult.parsed };
           }
@@ -475,15 +733,50 @@ export class GenieOrchestrator {
         finalReply = 'I completed those checks. Let me know how you would like to proceed.';
       }
 
-      // Persist updated conversation state
+      // Select ONLY cards that are actually referenced in Genie's final reply
+      // (by exact dish ID first, then exact dish name longest-first, deduped by name)
+      // so same-name dataset variants (e.g. D1877/D1878/D1880 "Hyderabadi Chicken Biryani") never spam cards.
+      const matchedCards: RecommendedDishCard[] = [];
+      const seenCardIds = new Set<string>();
+      const seenNames = new Set<string>();
+      const replyLower = finalReply.toLowerCase();
+      const allCandidates = Array.from(candidateCardsById.values());
+
+      // Pass 1: exact Dish ID mentions (e.g. D0827, D1880)
+      for (const c of allCandidates) {
+        if (matchedCards.length >= 4) break;
+        const idRegex = new RegExp(`\\b${c.dish.id}\\b`, 'i');
+        if (idRegex.test(finalReply) && !seenCardIds.has(c.dish.id)) {
+          seenCardIds.add(c.dish.id);
+          seenNames.add(c.dish.name.trim().toLowerCase());
+          matchedCards.push(c);
+        }
+      }
+
+      // Pass 2: exact dish name mentions (only if that name was NOT already matched by an explicit ID in Pass 1)
+      if (matchedCards.length < 4) {
+        const byNameLen = [...allCandidates].sort((a, b) => b.dish.name.length - a.dish.name.length);
+        for (const c of byNameLen) {
+          if (matchedCards.length >= 4) break;
+          const dName = c.dish.name.trim().toLowerCase();
+          if (seenCardIds.has(c.dish.id) || seenNames.has(dName)) continue;
+          if (dName.length >= 5 && replyLower.includes(dName)) {
+            seenCardIds.add(c.dish.id);
+            seenNames.add(dName);
+            matchedCards.push(c);
+          }
+        }
+      }
+
+      // Persist updated conversation state (AES-256-GCM encrypt pending_confirmation_id at rest)
       await this.repo.updateConversationState(auth.userId, conversation.id, {
         agent_state: agentState,
-        pending_confirmation_id: pendingConfirmationId,
+        pending_confirmation_id: encryptPendingToken(pendingConfirmationId, this.tokenEncryptionSecret),
         pending_confirmation_expires_at: pendingExpiresAt,
-        pending_preview_snapshot: pendingPreview as unknown as Record<string, unknown> | null,
+        pending_preview_snapshot: pendingSnapshot,
       });
 
-      // Persist assistant reply
+      // Persist assistant reply with trace/card metadata so page refresh restores full UI context cleanly
       await this.repo.appendMessage({
         conversation_id: conversation.id,
         user_id: auth.userId,
@@ -493,45 +786,20 @@ export class GenieOrchestrator {
           tool_count: toolTraces.length,
           agent_state: agentState,
           has_preview: Boolean(generatedPreview),
+          tool_traces: toolTraces,
+          cards: matchedCards,
+          preview: generatedPreview ? { ...generatedPreview, confirmation_id: '[STORED_SERVER_SIDE]' } : null,
         },
       });
-
-      // Select ONLY cards that are actually referenced in Genie's final reply
-      // (by exact dish ID first, then exact dish name longest-first) so cards never contradict prose.
-      const matchedCards: RecommendedDishCard[] = [];
-      const seenCardIds = new Set<string>();
-      const replyLower = finalReply.toLowerCase();
-      const allCandidates = Array.from(candidateCardsById.values());
-
-      // Pass 1: exact Dish ID mentions (e.g. D0827)
-      for (const c of allCandidates) {
-        if (matchedCards.length >= 4) break;
-        const idRegex = new RegExp(`\\b${c.dish.id}\\b`, 'i');
-        if (idRegex.test(finalReply) && !seenCardIds.has(c.dish.id)) {
-          seenCardIds.add(c.dish.id);
-          matchedCards.push(c);
-        }
-      }
-
-      // Pass 2: exact dish name mentions (longest-first to prefer "Lemon Rice (Special)" over "Lemon Rice")
-      if (matchedCards.length < 4) {
-        const byNameLen = [...allCandidates].sort((a, b) => b.dish.name.length - a.dish.name.length);
-        for (const c of byNameLen) {
-          if (matchedCards.length >= 4) break;
-          if (seenCardIds.has(c.dish.id)) continue;
-          const dName = c.dish.name.trim().toLowerCase();
-          if (dName.length >= 5 && replyLower.includes(dName)) {
-            seenCardIds.add(c.dish.id);
-            matchedCards.push(c);
-          }
-        }
-      }
 
       if (matchedCards.length > 0) {
         callbacks.onCards?.(matchedCards);
       }
 
-      callbacks.onToken?.(finalReply);
+      // Only emit full fallback blob if adapter didn't already stream real deltas
+      if (!streamedAnyDelta) {
+        callbacks.onToken?.(finalReply);
+      }
 
       return {
         conversationId: conversation.id,

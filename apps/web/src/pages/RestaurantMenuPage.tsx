@@ -8,7 +8,7 @@ import { api } from '../lib/api';
 
 export function RestaurantMenuPage() {
   const { id } = useParams<{ id: string }>();
-  const { token, cart, addDishToCart } = useAuth();
+  const { token, cart, profile, addDishToCart, requestMixedCart } = useAuth();
   const navigate = useNavigate();
 
   const [restaurant, setRestaurant] = useState<{
@@ -17,7 +17,7 @@ export function RestaurantMenuPage() {
     city: string;
     cuisine: string;
     description_untrusted: string;
-    rating: number;
+    rating: number | null;
     hours: { open_hours: string; accepts_orders: boolean; status_label: string };
     eta: { eta_minutes: number; eta_is_approximate: boolean; label: string };
   } | null>(null);
@@ -43,7 +43,7 @@ export function RestaurantMenuPage() {
       })
       .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load menu.'))
       .finally(() => setLoading(false));
-  }, [token, id]);
+  }, [token, id, profile?.diet, profile?.diet_enforcement_mode, profile?.allergens.join(',')]);
 
   const handleAdd = async (dishId: string) => {
     setAddingDishId(dishId);
@@ -107,7 +107,7 @@ export function RestaurantMenuPage() {
                 </span>
               </div>
               <p className="text-[14px] text-muted-gray-green">
-                {restaurant.cuisine} • {restaurant.city} • ★ {restaurant.rating.toFixed(1)} • Hours: {restaurant.hours.open_hours} IST
+                {restaurant.cuisine} • {restaurant.city} • {restaurant.rating !== null ? `★ ${restaurant.rating.toFixed(1)}` : 'Unrated'} • Hours: {restaurant.hours.open_hours} IST
               </p>
               <p className="text-[12px] text-muted-gray-green bg-surface-container-low border border-soft-neutral-border px-3 py-2 rounded-[8px]">
                 {disclaimer}
@@ -138,6 +138,17 @@ export function RestaurantMenuPage() {
                   key={d.id}
                   dish={d}
                   onAdd={handleAdd}
+                  onRequestMixedCart={
+                    (profile?.diet_enforcement_mode ?? 'strict') === 'strict'
+                      ? (dish) =>
+                          requestMixedCart(
+                            dish.id,
+                            dish.name,
+                            dish.safety.reasons.join(' '),
+                            1
+                          )
+                      : undefined
+                  }
                   adding={addingDishId === d.id}
                   inCartQty={qtyMap.get(d.id) ?? 0}
                   disabled={!restaurant.hours.accepts_orders}

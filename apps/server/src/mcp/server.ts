@@ -4,10 +4,15 @@ import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
 import {
   AddToCartInputSchema,
   CancelOrderInputSchema,
+  CartViewOutputSchema,
   GetMenuInputSchema,
+  GetMenuOutputSchema,
+  OrderOrGroupOutputSchema,
   PlaceOrderInputSchema,
   PreviewOrderInputSchema,
+  PreviewOrderOutputSchema,
   SearchRestaurantsInputSchema,
+  SearchRestaurantsOutputSchema,
   TrackOrderInputSchema,
   ViewCartInputSchema,
 } from '@twiggy/contracts';
@@ -17,6 +22,9 @@ import type { AuthService } from '../auth.js';
 function okResult(payload: unknown) {
   return {
     content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
+    ...(payload && typeof payload === 'object'
+      ? { structuredContent: payload as Record<string, unknown> }
+      : {}),
   };
 }
 
@@ -66,6 +74,8 @@ function createMcpServerForRequest(commerce: CommerceService, auth: AuthContext)
       description:
         'Search restaurants and eligible dishes applying the authenticated user dietary and allergen profile automatically. Always returns real database-backed prices, open/closed status (is_open AND Asia/Kolkata open_hours), and server-calculated ETA. Filter max_price applies to individual dishes; max_total applies to whole orders.',
       inputSchema: SearchRestaurantsInputSchema,
+      outputSchema: SearchRestaurantsOutputSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async (args) => {
       try {
@@ -82,6 +92,8 @@ function createMcpServerForRequest(commerce: CommerceService, auth: AuthContext)
       description:
         'Retrieve the menu for a specific restaurant ID (e.g. R001) with real prices, dietary classification, Jain flag, allergens, spice level, prep time, availability, and safety evaluation.',
       inputSchema: GetMenuInputSchema,
+      outputSchema: GetMenuOutputSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async (args) => {
       try {
@@ -96,8 +108,10 @@ function createMcpServerForRequest(commerce: CommerceService, auth: AuthContext)
     'add_to_cart',
     {
       description:
-        'Add a dish (by dish_id, e.g. D0001) to the authenticated user cart after server-side diet, allergen, availability, open-restaurant (is_open AND Asia/Kolkata hours), single-restaurant, and optional budget validation.',
+        'Add a dish (by dish_id, e.g. D0001) to the authenticated user multi-restaurant basket. Items from different restaurants are placed in separate restaurant groups automatically — do NOT ask the user to switch or clear carts. Always enforces server-side diet, allergen, availability, open-restaurant (is_open AND Asia/Kolkata hours), and explicit lower budget caps. Returns a structured budget_warning if the combined basket exceeds the saved default budget.',
       inputSchema: AddToCartInputSchema,
+      outputSchema: CartViewOutputSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
     async (args) => {
       try {
@@ -112,8 +126,10 @@ function createMcpServerForRequest(commerce: CommerceService, auth: AuthContext)
     'view_cart',
     {
       description:
-        'View the authenticated user active cart including cart version, restaurant, items, server-calculated totals, ETA, and safety summary.',
+        'View the authenticated user aggregated multi-restaurant basket including restaurant groups[], per-restaurant subtotals and ETAs, combined totals, basket_version, and safety summary.',
       inputSchema: ViewCartInputSchema,
+      outputSchema: CartViewOutputSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async () => {
       try {
@@ -128,8 +144,10 @@ function createMcpServerForRequest(commerce: CommerceService, auth: AuthContext)
     'preview_order',
     {
       description:
-        'Validate the active cart (rechecking open hours in Asia/Kolkata, availability, prices, diet, and allergens) and create a short-lived persisted order preview returning confirmation_id. Does NOT place the order. Totals above ₹2,000 require a second explicit high-value acknowledgement.',
+        'Validate all active restaurant groups (or optional restaurant_ids subset) — rechecking open hours in Asia/Kolkata, city serviceability, availability, prices, diet, allergens, and aggregate budget — and create a short-lived aggregate confirmation_id. Does NOT place orders. Combined totals above ₹2,000 require a second explicit high-value acknowledgement. Multi-restaurant checkouts create separate orders with separate ETAs.',
       inputSchema: PreviewOrderInputSchema,
+      outputSchema: PreviewOrderOutputSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
     async (args) => {
       try {
@@ -144,8 +162,10 @@ function createMcpServerForRequest(commerce: CommerceService, auth: AuthContext)
     'place_order',
     {
       description:
-        'Place an order atomically using a valid, unexpired, unconsumed confirmation_id from preview_order. For orders above ₹2,000, high_value_acknowledged must be true after a second explicit user acknowledgement; otherwise HIGH_VALUE_ACK_REQUIRED is returned without consuming confirmation_id.',
+        'Atomically place one parent checkout group and one independent child order per restaurant using a valid, unexpired, unconsumed confirmation_id from preview_order. For combined totals above ₹2,000, high_value_acknowledged must be true after a second explicit user acknowledgement; otherwise HIGH_VALUE_ACK_REQUIRED is returned without consuming confirmation_id.',
       inputSchema: PlaceOrderInputSchema,
+      outputSchema: OrderOrGroupOutputSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async (args) => {
       try {
@@ -160,12 +180,14 @@ function createMcpServerForRequest(commerce: CommerceService, auth: AuthContext)
     'track_order',
     {
       description:
-        'Track an order belonging to the authenticated user, advancing any due simulated lifecycle transition (PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED).',
+        'Track either an individual restaurant order OR a parent multi-restaurant checkout group belonging to the authenticated user (passing its UUID as order_id), advancing any due simulated lifecycle transitions independently per restaurant.',
       inputSchema: TrackOrderInputSchema,
+      outputSchema: OrderOrGroupOutputSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async (args) => {
       try {
-        return okResult(await commerce.trackOrder(auth, args));
+        return okResult(await commerce.trackOrderOrGroup(auth, args));
       } catch (err) {
         return errResult(err);
       }
@@ -176,12 +198,14 @@ function createMcpServerForRequest(commerce: CommerceService, auth: AuthContext)
     'cancel_order',
     {
       description:
-        'Cancel an eligible order belonging to the authenticated user (allowed only in PLACED or ACCEPTED states before preparation starts).',
+        'Cancel either an individual restaurant order OR an entire parent checkout group belonging to the authenticated user (allowed only in PLACED or ACCEPTED states). Never silently cancels only a subset of a group — returns PARTIAL_CANCELLATION_CONFIRMATION_REQUIRED listing cancellable and non-cancellable child orders.',
       inputSchema: CancelOrderInputSchema,
+      outputSchema: OrderOrGroupOutputSchema,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
     async (args) => {
       try {
-        return okResult(await commerce.cancelOrder(auth, args));
+        return okResult(await commerce.cancelOrderOrGroup(auth, args));
       } catch (err) {
         return errResult(err);
       }

@@ -21,7 +21,7 @@ export function evaluateCartRestaurantMatch(input: {
     return denyDecision({
       policy: 'CART_INTEGRITY_POLICY',
       code: 'CART_VERSION_MISMATCH',
-      reason: `Your cart already has items from ${input.currentRestaurantName ?? input.cart.restaurant_id}. Replace the cart to add items from ${input.requestedRestaurantName}?`,
+      reason: `Your cart already has items from ${input.currentRestaurantName ?? input.cart.restaurant_id}. Keep your current cart, or switch to ${input.requestedRestaurantName}? Your ${input.currentRestaurantName ?? input.cart.restaurant_id} cart will be saved so you can restore it anytime.`,
       entityType: 'cart',
       entityId: input.cart.id,
       requiredAction: 'REPLACE_OR_KEEP_CART',

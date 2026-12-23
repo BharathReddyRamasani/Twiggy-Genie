@@ -123,9 +123,12 @@ export interface AllergenCheckResult {
  * Conservative fail-closed: if the user declares any allergen and dish allergen
  * metadata is null/missing, the dish is NOT marked eligible.
  */
+import { scanTextForAllergens } from './guardrails/allergenGuard.js';
+
 export function checkAllergens(
   userAllergensRaw: ReadonlyArray<string>,
-  dishAllergensRaw: ReadonlyArray<string> | null | undefined
+  dishAllergensRaw: ReadonlyArray<string> | null | undefined,
+  dishDescription?: string | null
 ): AllergenCheckResult {
   const userAllergens = normalizeAllergenList(userAllergensRaw);
   const metadataPresent = Array.isArray(dishAllergensRaw);
@@ -156,6 +159,20 @@ export function checkAllergens(
       matchedAllergens: matched,
       reason: `Contains restricted allergen(s): ${matched.join(', ')}.`,
     };
+  }
+
+  if (dishDescription) {
+    const scan = scanTextForAllergens(dishDescription);
+    const textMatched = userAllergens.filter((a) => scan.detected.includes(a));
+    if (textMatched.length > 0) {
+      const terms = textMatched.flatMap((a) => scan.matchedTerms[a] ?? [a]);
+      return {
+        ok: false,
+        metadataStatus: 'verified_present',
+        matchedAllergens: textMatched,
+        reason: `Potential undeclared allergen(s) detected in dish description (${terms.join(', ')}); blocked conservatively.`,
+      };
+    }
   }
 
   return {

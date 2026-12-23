@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { AddToCartInputSchema, UpdateCartItemInputSchema } from '@twiggy/contracts';
-import type { CommerceService } from '@twiggy/domain';
+import { DomainError, type CommerceService } from '@twiggy/domain';
 import type { AuthService } from '../auth.js';
 
 export function registerCartRoutes(
@@ -11,6 +11,20 @@ export function registerCartRoutes(
   app.get('/api/cart', async (req) => {
     const auth = await authService.verifyRequest(req);
     return commerce.viewCart(auth);
+  });
+
+  app.get('/api/cart/saved', async (req) => {
+    const auth = await authService.verifyRequest(req);
+    return commerce.listSavedCarts(auth);
+  });
+
+  app.post('/api/cart/switch', async (req) => {
+    const auth = await authService.verifyRequest(req);
+    const body = (req.body ?? {}) as { restaurant_id?: string };
+    if (!body.restaurant_id || typeof body.restaurant_id !== 'string' || !body.restaurant_id.trim()) {
+      throw new DomainError('VALIDATION_ERROR', 'restaurant_id is required.', 400);
+    }
+    return commerce.switchCartRestaurant(auth, body.restaurant_id.trim());
   });
 
   app.post('/api/cart/items', async (req) => {
@@ -30,6 +44,15 @@ export function registerCartRoutes(
     const auth = await authService.verifyRequest(req);
     const { itemId } = req.params as { itemId: string };
     return commerce.removeCartItem(auth, itemId);
+  });
+
+  app.delete('/api/cart/groups/:restaurantId', async (req) => {
+    const auth = await authService.verifyRequest(req);
+    const { restaurantId } = req.params as { restaurantId: string };
+    if (!restaurantId || !restaurantId.trim()) {
+      throw new DomainError('VALIDATION_ERROR', 'restaurantId is required.', 400);
+    }
+    return commerce.clearRestaurantCart(auth, restaurantId.trim());
   });
 
   app.delete('/api/cart', async (req) => {

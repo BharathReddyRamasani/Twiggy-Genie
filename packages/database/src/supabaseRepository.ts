@@ -9,17 +9,21 @@ import type {
 } from '@twiggy/contracts';
 import {
   DomainError,
+  type CancelOrderGroupRpcResult,
   type CancelOrderRpcResult,
   type CommerceRepository,
   type DishFilter,
+  type PlaceOrderGroupRpcResult,
   type PlaceOrderRpcResult,
   type RestaurantFilter,
   type StoredCart,
   type StoredCartItem,
+  type StoredCheckoutConfirmation,
   type StoredConfirmation,
   type StoredConversation,
   type StoredMessage,
   type StoredOrder,
+  type StoredOrderGroup,
   type StoredOrderItem,
 } from '@twiggy/domain';
 
@@ -94,14 +98,26 @@ export class SupabaseCommerceRepository implements CommerceRepository {
       .range(filter.offset ?? 0, (filter.offset ?? 0) + (filter.limit ?? 120) - 1);
     const { data, error } = await q;
     if (error) throw new DomainError('DB_ERROR', error.message, 500);
-    return (data ?? []).map((r) => ({ ...r, lat: Number(r.lat), lng: Number(r.lng), rating: Number(r.rating) })) as Restaurant[];
+    return (data ?? []).map((r) => ({
+      ...r,
+      data_source: r.data_source ?? 'challenge_dataset',
+      lat: r.lat === null || r.lat === undefined ? null : Number(r.lat),
+      lng: r.lng === null || r.lng === undefined ? null : Number(r.lng),
+      rating: r.rating === null || r.rating === undefined ? null : Number(r.rating),
+    })) as Restaurant[];
   }
 
   public async getRestaurantById(id: string): Promise<Restaurant | null> {
     const { data, error } = await this.client.from('restaurants').select('*').eq('id', id).maybeSingle();
     if (error) throw new DomainError('DB_ERROR', error.message, 500);
     if (!data) return null;
-    return { ...data, lat: Number(data.lat), lng: Number(data.lng), rating: Number(data.rating) } as Restaurant;
+    return {
+      ...data,
+      data_source: data.data_source ?? 'challenge_dataset',
+      lat: data.lat === null || data.lat === undefined ? null : Number(data.lat),
+      lng: data.lng === null || data.lng === undefined ? null : Number(data.lng),
+      rating: data.rating === null || data.rating === undefined ? null : Number(data.rating),
+    } as Restaurant;
   }
 
   public async listDishesByRestaurants(filter: DishFilter): Promise<Dish[]> {
@@ -112,7 +128,17 @@ export class SupabaseCommerceRepository implements CommerceRepository {
     if (filter.maxPricePaise !== undefined) q = q.lte('price_paise', filter.maxPricePaise);
     if (filter.minSpiceLevel !== undefined) q = q.gte('spice_level', filter.minSpiceLevel);
     if (filter.maxSpiceLevel !== undefined) q = q.lte('spice_level', filter.maxSpiceLevel);
-    if (filter.query && filter.query.trim()) q = q.ilike('name', `%${filter.query.trim()}%`);
+    if (filter.query && filter.query.trim()) {
+      const tokens = filter.query
+        .trim()
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((t) => t.length >= 2)
+        .slice(0, 6);
+      for (const tok of tokens) {
+        q = q.ilike('name', `%${tok}%`);
+      }
+    }
     q = q.order('rating', { ascending: false }).order('price_paise', { ascending: true });
     const { data, error } = await q;
     if (error) throw new DomainError('DB_ERROR', error.message, 500);
@@ -145,6 +171,32 @@ export class SupabaseCommerceRepository implements CommerceRepository {
       .select('*')
       .eq('user_id', userId)
       .eq('status', 'active')
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error) throw new DomainError('DB_ERROR', error.message, 500);
+    return (data as StoredCart | null) ?? null;
+  }
+
+  public async listActiveCarts(userId: string): Promise<StoredCart[]> {
+    const { data, error } = await this.client
+      .from('carts')
+      .select('*')
+      .eq('user_id', userId)
+      .eq('status', 'active')
+      .not('restaurant_id', 'is', null)
+      .order('created_at', { ascending: true });
+    if (error) throw new DomainError('DB_ERROR', error.message, 500);
+    return (data ?? []) as StoredCart[];
+  }
+
+  public async getActiveCartForRestaurant(userId: string, restaurantId: string): Promise<StoredCart | null> {
+    const { data, error } = await this.client
+      .from('carts')
+      .select('*')
+      .eq('user_id', userId)
+      .eq('restaurant_id', restaurantId)
+      .eq('status', 'active')
       .maybeSingle();
     if (error) throw new DomainError('DB_ERROR', error.message, 500);
     return (data as StoredCart | null) ?? null;
@@ -161,7 +213,7 @@ export class SupabaseCommerceRepository implements CommerceRepository {
   }
 
   public async createOrGetActiveCart(userId: string, restaurantId: string): Promise<StoredCart> {
-    const existing = await this.getActiveCart(userId);
+    const existing = await this.getActiveCartForRestaurant(userId, restaurantId);
     if (existing) return existing;
     const { data, error } = await this.client
       .from('carts')
@@ -169,7 +221,7 @@ export class SupabaseCommerceRepository implements CommerceRepository {
       .select('*')
       .single();
     if (error) {
-      const retry = await this.getActiveCart(userId);
+      const retry = await this.getActiveCartForRestaurant(userId, restaurantId);
       if (retry) return retry;
       throw new DomainError('DB_ERROR', error.message, 500);
     }
@@ -207,15 +259,17 @@ export class SupabaseCommerceRepository implements CommerceRepository {
     quantity: number,
     notes?: string
   ): Promise<{ cart: StoredCart; removed: boolean }> {
-    const cart = await this.getActiveCart(userId);
-    if (!cart) throw new DomainError('CART_ITEM_NOT_FOUND', 'Cart item not found.', 404);
+    const activeCarts = await this.listActiveCarts(userId);
+    const activeIds = activeCarts.map((c) => c.id);
+    if (activeIds.length === 0) throw new DomainError('CART_ITEM_NOT_FOUND', 'Cart item not found.', 404);
     const { data: item } = await this.client
       .from('cart_items')
-      .select('id')
+      .select('id, cart_id')
       .eq('id', itemId)
-      .eq('cart_id', cart.id)
+      .in('cart_id', activeIds)
       .maybeSingle();
     if (!item) throw new DomainError('CART_ITEM_NOT_FOUND', 'Cart item not found.', 404);
+    const cart = activeCarts.find((c) => c.id === String((item as { cart_id: string }).cart_id))!;
 
     if (quantity <= 0) {
       await this.client.from('cart_items').delete().eq('id', itemId);
@@ -232,14 +286,14 @@ export class SupabaseCommerceRepository implements CommerceRepository {
     return (await this.updateCartItemQuantity(userId, itemId, 0)).cart;
   }
 
-  public async clearCart(userId: string): Promise<StoredCart | null> {
-    const cart = await this.getActiveCart(userId);
+  public async clearRestaurantCart(userId: string, restaurantId: string): Promise<StoredCart | null> {
+    const cart = await this.getActiveCartForRestaurant(userId, restaurantId);
     if (!cart) return null;
     await this.client.from('cart_items').delete().eq('cart_id', cart.id);
     const { data, error } = await this.client
       .from('carts')
       .update({
-        restaurant_id: null,
+        status: 'cleared',
         subtotal_paise: 0,
         delivery_fee_paise: 0,
         tax_paise: 0,
@@ -250,28 +304,111 @@ export class SupabaseCommerceRepository implements CommerceRepository {
       .select('*')
       .single();
     if (error) throw new DomainError('DB_ERROR', error.message, 500);
+    await this.invalidateCartConfirmations(cart.id);
     return data as StoredCart;
+  }
+
+  public async clearCart(userId: string): Promise<StoredCart | null> {
+    const carts = await this.listActiveCarts(userId);
+    if (carts.length === 0) return null;
+    let first: StoredCart | null = null;
+    for (const c of carts) {
+      await this.client.from('cart_items').delete().eq('cart_id', c.id);
+      const { data, error } = await this.client
+        .from('carts')
+        .update({
+          status: 'cleared',
+          subtotal_paise: 0,
+          delivery_fee_paise: 0,
+          tax_paise: 0,
+          total_paise: 0,
+          cart_version: c.cart_version + 1,
+        })
+        .eq('id', c.id)
+        .select('*')
+        .single();
+      if (error) throw new DomainError('DB_ERROR', error.message, 500);
+      await this.invalidateCartConfirmations(c.id);
+      if (!first) first = data as StoredCart;
+    }
+    return first;
+  }
+
+  public async listSavedCarts(userId: string): Promise<Array<{ cart: StoredCart; item_count: number }>> {
+    const { data, error } = await this.client
+      .from('carts')
+      .select('*, cart_items(quantity)')
+      .eq('user_id', userId)
+      .eq('status', 'saved')
+      .not('restaurant_id', 'is', null)
+      .order('updated_at', { ascending: false })
+      .limit(20);
+    if (error) throw new DomainError('DB_ERROR', error.message, 500);
+    return (data ?? [])
+      .map((row) => {
+        const items = Array.isArray((row as { cart_items?: Array<{ quantity: number }> }).cart_items)
+          ? (row as { cart_items: Array<{ quantity: number }> }).cart_items
+          : [];
+        const itemCount = items.reduce((sum, it) => sum + Number(it.quantity ?? 0), 0);
+        const { cart_items: _omitted, ...cartRow } = row as Record<string, unknown>;
+        return { cart: cartRow as unknown as StoredCart, item_count: itemCount };
+      })
+      .filter((entry) => entry.item_count > 0);
   }
 
   public async replaceCartRestaurant(userId: string, newRestaurantId: string): Promise<StoredCart> {
     const cart = await this.getActiveCart(userId);
-    if (!cart) return this.createOrGetActiveCart(userId, newRestaurantId);
-    await this.client.from('cart_items').delete().eq('cart_id', cart.id);
-    const { data, error } = await this.client
+    if (cart) {
+      if (cart.restaurant_id === newRestaurantId) return cart;
+      await this.invalidateCartConfirmations(cart.id);
+      const items = await this.getCartItems(cart.id);
+      if (items.length > 0 && cart.restaurant_id) {
+        await this.client
+          .from('carts')
+          .delete()
+          .eq('user_id', userId)
+          .eq('restaurant_id', cart.restaurant_id)
+          .eq('status', 'saved');
+        await this.client
+          .from('carts')
+          .update({ status: 'saved', cart_version: cart.cart_version + 1 })
+          .eq('id', cart.id);
+      } else {
+        await this.client
+          .from('carts')
+          .update({
+            status: 'cleared',
+            restaurant_id: null,
+            subtotal_paise: 0,
+            delivery_fee_paise: 0,
+            tax_paise: 0,
+            total_paise: 0,
+            cart_version: cart.cart_version + 1,
+          })
+          .eq('id', cart.id);
+      }
+    }
+
+    const { data: saved } = await this.client
       .from('carts')
-      .update({
-        restaurant_id: newRestaurantId,
-        subtotal_paise: 0,
-        delivery_fee_paise: 0,
-        tax_paise: 0,
-        total_paise: 0,
-        cart_version: cart.cart_version + 1,
-      })
-      .eq('id', cart.id)
       .select('*')
-      .single();
-    if (error) throw new DomainError('DB_ERROR', error.message, 500);
-    return data as StoredCart;
+      .eq('user_id', userId)
+      .eq('restaurant_id', newRestaurantId)
+      .eq('status', 'saved')
+      .maybeSingle();
+
+    if (saved) {
+      const { data: restored, error } = await this.client
+        .from('carts')
+        .update({ status: 'active', cart_version: Number(saved.cart_version) + 1 })
+        .eq('id', saved.id)
+        .select('*')
+        .single();
+      if (error) throw new DomainError('DB_ERROR', error.message, 500);
+      return restored as StoredCart;
+    }
+
+    return this.createOrGetActiveCart(userId, newRestaurantId);
   }
 
   public async saveCartTotals(
@@ -298,6 +435,101 @@ export class SupabaseCommerceRepository implements CommerceRepository {
       .eq('cart_id', cartId)
       .is('consumed_at', null)
       .is('invalidated_at', null);
+    await this.client
+      .from('checkout_confirmations')
+      .update({ invalidated_at: new Date().toISOString() })
+      .contains('cart_ids', [cartId])
+      .is('consumed_at', null)
+      .is('invalidated_at', null);
+  }
+
+  public async createCheckoutConfirmation(
+    data: Omit<StoredCheckoutConfirmation, 'id' | 'consumed_at' | 'invalidated_at' | 'order_group_id'>
+  ): Promise<StoredCheckoutConfirmation> {
+    const { data: row, error } = await this.client
+      .from('checkout_confirmations')
+      .insert(data)
+      .select('*')
+      .single();
+    if (error) throw new DomainError('DB_ERROR', error.message, 500);
+    return row as StoredCheckoutConfirmation;
+  }
+
+  public async getCheckoutConfirmationByHash(tokenHash: string): Promise<StoredCheckoutConfirmation | null> {
+    const { data, error } = await this.client
+      .from('checkout_confirmations')
+      .select('*')
+      .eq('token_hash', tokenHash)
+      .maybeSingle();
+    if (error) throw new DomainError('DB_ERROR', error.message, 500);
+    return (data as StoredCheckoutConfirmation | null) ?? null;
+  }
+
+  public async placeOrderGroupFromConfirmation(input: {
+    userId: string;
+    tokenHash: string;
+    highValueAcknowledged: boolean;
+    simulatorIntervalSeconds: number;
+    openRestaurantIds: string[];
+  }): Promise<PlaceOrderGroupRpcResult> {
+    const { data, error } = await this.client.rpc('place_order_group_from_confirmation', {
+      p_user_id: input.userId,
+      p_token_hash: input.tokenHash,
+      p_high_value_acknowledged: input.highValueAcknowledged,
+      p_simulator_interval_seconds: input.simulatorIntervalSeconds,
+      p_open_restaurant_ids: input.openRestaurantIds,
+    });
+    if (error) throw new DomainError('DB_ERROR', error.message, 500);
+    return data as PlaceOrderGroupRpcResult;
+  }
+
+  public async listOrderGroups(userId: string, limit = 25): Promise<StoredOrderGroup[]> {
+    const { data, error } = await this.client
+      .from('order_groups')
+      .select('*')
+      .eq('user_id', userId)
+      .order('placed_at', { ascending: false })
+      .limit(limit);
+    if (error) throw new DomainError('DB_ERROR', error.message, 500);
+    return (data ?? []) as StoredOrderGroup[];
+  }
+
+  public async getOrderGroupById(orderGroupId: string): Promise<StoredOrderGroup | null> {
+    const { data, error } = await this.client
+      .from('order_groups')
+      .select('*')
+      .eq('id', orderGroupId)
+      .maybeSingle();
+    if (error) throw new DomainError('DB_ERROR', error.message, 500);
+    return (data as StoredOrderGroup | null) ?? null;
+  }
+
+  public async getOrdersByGroupId(orderGroupId: string): Promise<StoredOrder[]> {
+    const { data, error } = await this.client
+      .from('orders')
+      .select('*')
+      .eq('order_group_id', orderGroupId)
+      .order('restaurant_id', { ascending: true });
+    if (error) throw new DomainError('DB_ERROR', error.message, 500);
+    return (data ?? []) as StoredOrder[];
+  }
+
+  public async updateOrderGroupStatus(orderGroupId: string, status: StoredOrderGroup['status']): Promise<void> {
+    await this.client.from('order_groups').update({ status }).eq('id', orderGroupId);
+  }
+
+  public async cancelOrderGroup(
+    userId: string,
+    orderGroupId: string,
+    reason: string
+  ): Promise<CancelOrderGroupRpcResult> {
+    const { data, error } = await this.client.rpc('cancel_order_group_atomic', {
+      p_user_id: userId,
+      p_order_group_id: orderGroupId,
+      p_reason: reason,
+    });
+    if (error) throw new DomainError('DB_ERROR', error.message, 500);
+    return data as CancelOrderGroupRpcResult;
   }
 
   public async createConfirmation(
@@ -437,6 +669,17 @@ export class SupabaseCommerceRepository implements CommerceRepository {
       .maybeSingle();
     if (error) throw new DomainError('DB_ERROR', error.message, 500);
     return (data as StoredConversation | null) ?? null;
+  }
+
+  public async deleteConversation(userId: string, conversationId: string): Promise<boolean> {
+    const { data, error } = await this.client
+      .from('conversations')
+      .delete()
+      .eq('id', conversationId)
+      .eq('user_id', userId)
+      .select('id');
+    if (error) throw new DomainError('DB_ERROR', error.message, 500);
+    return Array.isArray(data) && data.length > 0;
   }
 
   public async createConversation(userId: string, title = 'New conversation'): Promise<StoredConversation> {

@@ -34,3 +34,25 @@ export function computeExpiryIso(
 ): string {
   return new Date(now.getTime() + Math.max(10, ttlSeconds) * 1000).toISOString();
 }
+
+export function generateBudgetChallengeToken(): GeneratedConfirmationToken {
+  const rawToken = `bgt_${randomBytes(32).toString('base64url')}`;
+  return {
+    rawToken,
+    tokenHash: hashConfirmationToken(rawToken),
+  };
+}
+
+/**
+ * Deterministic SHA-256 fingerprint binding a budget authorization or preview
+ * to the EXACT set of participating restaurant carts, versions, and payable totals.
+ */
+export function computeBasketFingerprint(
+  refs: ReadonlyArray<{ cart_id: string; cart_version: number; total_paise: number }>
+): string {
+  const canonical = [...refs]
+    .sort((a, b) => a.cart_id.localeCompare(b.cart_id))
+    .map((r) => `${r.cart_id}:${r.cart_version}:${r.total_paise}`)
+    .join('|');
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}

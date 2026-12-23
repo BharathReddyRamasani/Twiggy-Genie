@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CITIES, SUPPORTED_DIETS, type Diet, type SupportedLanguage, type UserPreference } from '@twiggy/contracts';
+import { CITIES, SUPPORTED_DIETS, type Diet, type DietEnforcementMode, type SupportedLanguage, type UserPreference } from '@twiggy/contracts';
 import { Shell } from '../components/Shell';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
@@ -25,6 +25,9 @@ export function ProfilePage() {
   const [city, setCity] = useState(profile?.city ?? 'Bengaluru');
   const [address, setAddress] = useState(profile?.delivery_address ?? '');
   const [diet, setDiet] = useState<Diet>(profile?.diet ?? 'veg');
+  const [dietEnforcement, setDietEnforcement] = useState<DietEnforcementMode>(
+    profile?.diet_enforcement_mode ?? 'strict'
+  );
   const [allergens, setAllergens] = useState<string[]>(profile?.allergens ?? []);
   const [budget, setBudget] = useState(
     profile?.default_budget_paise ? String(Math.round(profile.default_budget_paise / 100)) : ''
@@ -48,6 +51,7 @@ export function ProfilePage() {
         city,
         delivery_address: address.trim(),
         diet,
+        diet_enforcement_mode: dietEnforcement,
         allergens,
         default_budget_rupees: budget.trim() ? Number(budget) : null,
       });
@@ -122,6 +126,20 @@ export function ProfilePage() {
               </select>
             </label>
             <label className="flex flex-col gap-1 text-[13px] font-semibold">
+              Diet enforcement
+              <select
+                value={dietEnforcement}
+                onChange={(e) => setDietEnforcement(e.target.value as DietEnforcementMode)}
+                className="bg-warm-ivory border border-soft-neutral-border rounded-[8px] px-3 py-2 text-[14px] font-normal"
+              >
+                <option value="strict">Strict restriction (blocks incompatible items)</option>
+                <option value="preference">Preference only (allows mixed veg &amp; non-veg carts)</option>
+              </select>
+              <span className="text-[11px] font-normal text-muted-gray-green">
+                Allergen exclusions always stay strict in both modes.
+              </span>
+            </label>
+            <label className="flex flex-col gap-1 text-[13px] font-semibold">
               Default budget (₹)
               <input
                 type="number"
@@ -131,6 +149,9 @@ export function ProfilePage() {
                 placeholder="No default cap"
                 className="bg-warm-ivory border border-soft-neutral-border rounded-[8px] px-3 py-2 text-[14px] font-normal font-mono"
               />
+              <span className="text-[11px] font-normal text-muted-gray-green">
+                Your normal checkout spending limit. Temporary one-time authorizations never change this value.
+              </span>
             </label>
           </div>
 

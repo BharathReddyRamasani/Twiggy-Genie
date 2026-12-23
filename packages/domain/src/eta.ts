@@ -69,18 +69,36 @@ export function resolveCustomerCoordinates(profile: {
   return { coords: { lat: NaN, lng: NaN }, isApproximate: true };
 }
 
+export function normalizeCityName(city: string | null | undefined): string {
+  const c = (city ?? '').trim().toLowerCase();
+  if (c === 'bangalore') return 'bengaluru';
+  if (c === 'bombay') return 'mumbai';
+  if (c === 'madras') return 'chennai';
+  return c;
+}
+
 export function calculateEta(
   prepMinutes: number,
-  restaurantCoords: Coordinates,
+  restaurantCoords: { lat: number | null; lng: number | null },
   customer: { city: string; delivery_lat: number | null; delivery_lng: number | null },
-  policy: EtaPolicy = DEFAULT_ETA_POLICY
+  policy: EtaPolicy = DEFAULT_ETA_POLICY,
+  restaurantCity?: string
 ): EtaEstimate {
-  const { coords, isApproximate } = resolveCustomerCoordinates(customer);
+  const { coords, isApproximate: customerApprox } = resolveCustomerCoordinates(customer);
+  const restCoordsValid =
+    typeof restaurantCoords.lat === 'number' &&
+    typeof restaurantCoords.lng === 'number' &&
+    Number.isFinite(restaurantCoords.lat) &&
+    Number.isFinite(restaurantCoords.lng);
+  const isApproximate = customerApprox || !restCoordsValid;
   let distanceKm = 0;
   let travelMinutes = 0;
 
-  if (Number.isFinite(coords.lat) && Number.isFinite(coords.lng)) {
-    const rawKm = haversineDistanceKm(restaurantCoords, coords);
+  if (restCoordsValid && Number.isFinite(coords.lat) && Number.isFinite(coords.lng)) {
+    const rawKm = haversineDistanceKm(
+      { lat: restaurantCoords.lat!, lng: restaurantCoords.lng! },
+      coords
+    );
     distanceKm = Math.round(rawKm * policy.roadFactor * 100) / 100;
     travelMinutes = Math.max(
       1,
@@ -91,10 +109,21 @@ export function calculateEta(
     travelMinutes = 12;
   }
 
+  const normRestCity = normalizeCityName(restaurantCity);
+  const normCustCity = normalizeCityName(customer.city);
+  const crossCity = Boolean(normRestCity && normCustCity && normRestCity !== normCustCity);
+  const crossCityWarning = crossCity
+    ? `Cross-city location: restaurant is in ${restaurantCity} while your delivery city is ${customer.city} (~${distanceKm} km approx.). Cross-city delivery is not supported.`
+    : undefined;
+
   const safePrep = Math.max(0, Math.round(prepMinutes));
   const buffer = Math.max(0, Math.round(policy.handlingBufferMinutes));
+  // Never artificially cap or hide large distances — preserve real Haversine estimate honestly
   const etaMinutes = safePrep + travelMinutes + buffer;
   const approxSuffix = isApproximate ? ' (approx.)' : '';
+  const label = crossCity
+    ? `${etaMinutes} mins${approxSuffix} — cross-city`
+    : `${etaMinutes} mins${approxSuffix}`;
 
   return {
     eta_minutes: etaMinutes,
@@ -103,6 +132,11 @@ export function calculateEta(
     buffer_minutes: buffer,
     distance_km: distanceKm,
     eta_is_approximate: isApproximate,
-    label: `${etaMinutes} mins${approxSuffix}`,
+    label,
+    ...(restaurantCity ? { restaurant_city: restaurantCity } : {}),
+    ...(customer.city ? { customer_city: customer.city } : {}),
+    cross_city: crossCity,
+    delivery_supported: !crossCity,
+    ...(crossCityWarning ? { cross_city_warning: crossCityWarning } : {}),
   };
 }

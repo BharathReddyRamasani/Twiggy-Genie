@@ -1,4 +1,6 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import {
   DEFAULT_ETA_POLICY,
@@ -6,6 +8,11 @@ import {
   SYSTEM_CLOCK,
   type CommerceServiceConfig,
 } from '@twiggy/domain';
+
+// Load local cwd .env first, then fall back to monorepo root .env (works under npm --workspace cwd)
+dotenv.config();
+const __configDir = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.resolve(__configDir, '../../../.env') });
 
 const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -39,12 +46,19 @@ const EnvSchema = z.object({
 
   LLM_PROVIDER: z.enum(['gemini']).default('gemini'),
   GEMINI_API_KEY: z.string().optional(),
-  GEMINI_MODEL: z.string().default('gemini-3.8-flash'),
+  GEMINI_MODEL: z.string().default('gemini-3.5-flash-lite'),
   AGENT_MAX_TOOL_STEPS: z.coerce.number().int().min(1).max(15).default(8),
   AGENT_TIMEOUT_MS: z.coerce.number().int().min(5000).max(120000).default(45000),
 
   // Configurable per-client rate limit for POST /api/eval/token (no EVAL_TOKEN_SECRET required)
   EVAL_TOKEN_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).max(1000).default(120),
+  CONFIRMATION_ENCRYPTION_KEY: z.string().min(16).optional(),
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(5).default(1),
+
+  // Optional weather provider (server-side only; defaults to disabled with zero fabricated weather data)
+  WEATHER_PROVIDER: z.enum(['disabled', 'openweather']).default('disabled'),
+  WEATHER_API_KEY: z.string().optional(),
+  WEATHER_TIMEOUT_MS: z.coerce.number().int().min(500).max(10000).default(2500),
 });
 
 export interface AppConfig {

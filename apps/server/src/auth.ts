@@ -32,10 +32,32 @@ export function extractBearerToken(authorizationHeader: string | undefined): str
 export class AuthService {
   private readonly config: AppConfig;
   private readonly repo: CommerceRepository;
+  private adminClient: ReturnType<typeof createSupabaseAdminClient> | null = null;
+  private anonClient: ReturnType<typeof createSupabaseAnonClient> | null = null;
 
   constructor(config: AppConfig, repo: CommerceRepository) {
     this.config = config;
     this.repo = repo;
+  }
+
+  private getAdminClient() {
+    if (!this.adminClient) {
+      this.adminClient = createSupabaseAdminClient(
+        this.config.env.SUPABASE_URL,
+        this.config.env.SUPABASE_SERVICE_ROLE_KEY
+      );
+    }
+    return this.adminClient;
+  }
+
+  private getAnonClient() {
+    if (!this.anonClient) {
+      this.anonClient = createSupabaseAnonClient(
+        this.config.env.SUPABASE_URL,
+        this.config.env.SUPABASE_ANON_KEY
+      );
+    }
+    return this.anonClient;
   }
 
   public async verifyBearerHeader(authorizationHeader: string | undefined): Promise<AuthContext> {
@@ -49,10 +71,7 @@ export class AuthService {
   }
 
   public async verifyAccessToken(token: string): Promise<AuthContext> {
-    const admin = createSupabaseAdminClient(
-      this.config.env.SUPABASE_URL,
-      this.config.env.SUPABASE_SERVICE_ROLE_KEY
-    );
+    const admin = this.getAdminClient();
     const { data, error } = await admin.auth.getUser(token);
     if (error || !data?.user?.id) {
       throw new DomainError('INVALID_TOKEN', 'Supabase bearer token verification failed.', 401);
@@ -103,10 +122,7 @@ export class AuthService {
     const uniqueEmail = `eval-${randomUUID()}@eval.twiggy-genie.local`;
     const randomPassword = `Eval!${randomBytes(24).toString('base64url')}`;
 
-    const admin = createSupabaseAdminClient(
-      this.config.env.SUPABASE_URL,
-      this.config.env.SUPABASE_SERVICE_ROLE_KEY
-    );
+    const admin = this.getAdminClient();
 
     const { data: created, error: createErr } = await admin.auth.admin.createUser({
       email: uniqueEmail,
@@ -139,10 +155,7 @@ export class AuthService {
     });
 
     // Sign in with publishable-key client to obtain a genuine Supabase access token
-    const publishableClient = createSupabaseAnonClient(
-      this.config.env.SUPABASE_URL,
-      this.config.env.SUPABASE_ANON_KEY
-    );
+    const publishableClient = this.getAnonClient();
 
     const { data: sessionData, error: signInErr } = await publishableClient.auth.signInWithPassword({
       email: uniqueEmail,
@@ -185,10 +198,7 @@ export class AuthService {
     const budgetPaise = input.budget !== undefined ? rupeesToPaise(input.budget) : null;
     const autoConfirm = this.config.env.NODE_ENV !== 'production';
 
-    const admin = createSupabaseAdminClient(
-      this.config.env.SUPABASE_URL,
-      this.config.env.SUPABASE_SERVICE_ROLE_KEY
-    );
+    const admin = this.getAdminClient();
 
     const { data: created, error: createErr } = await admin.auth.admin.createUser({
       email,
@@ -234,10 +244,7 @@ export class AuthService {
       return { token: '', userId, profile, emailConfirmationRequired: true };
     }
 
-    const publishableClient = createSupabaseAnonClient(
-      this.config.env.SUPABASE_URL,
-      this.config.env.SUPABASE_ANON_KEY
-    );
+    const publishableClient = this.getAnonClient();
 
     const { data: sessionData, error: signInErr } = await publishableClient.auth.signInWithPassword({
       email,
