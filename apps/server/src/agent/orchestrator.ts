@@ -179,6 +179,114 @@ function summarizeToolResult(toolName: string, parsed: unknown, isError: boolean
   }
 }
 
+function compactDishForModel(d: Record<string, unknown>) {
+  const eta = d.eta as { eta_minutes?: number; cross_city?: boolean } | undefined;
+  const safety = d.safety as { eligible?: boolean; reasons?: string[]; diet_warning?: string } | undefined;
+  return {
+    id: d.id,
+    name: d.name,
+    price: d.price_formatted,
+    veg: d.veg_type,
+    ...(d.jain_friendly === true ? { jain: true } : {}),
+    spice: d.spice_level,
+    allergens: d.allergens,
+    ...(d.is_available === false ? { available: false } : {}),
+    ...(eta ? { eta_min: eta.eta_minutes, ...(eta.cross_city ? { cross_city: true } : {}) } : {}),
+    ...(safety && !safety.eligible ? { eligible: false, reasons: safety.reasons } : {}),
+    ...(safety?.diet_warning ? { diet_warning: safety.diet_warning } : {}),
+  };
+}
+
+/**
+ * Compacts verbose MCP payloads strictly for LLM context (real MCP responses, UI cards,
+ * and DB snapshots remain untouched). Cuts input tokens ~4-5x so multi-tool turns fit
+ * comfortably under Groq free-tier 7,000 ITPM limits and cut Gemini cost/latency.
+ */
+function compactToolPayloadForModel(toolName: string, parsed: unknown): unknown {
+  if (!parsed || typeof parsed !== 'object') return parsed;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.error) return obj;
+
+  if (toolName === 'search_restaurants' && Array.isArray(obj.restaurants)) {
+    return {
+      city: obj.city,
+      total: obj.total_matching_restaurants,
+      ...(obj.availability_hint ? { availability_hint: obj.availability_hint } : {}),
+      restaurants: obj.restaurants.slice(0, 6).map((raw) => {
+        const r = raw as Record<string, unknown>;
+        const hours = r.hours as { accepts_orders?: boolean; open_hours?: string } | undefined;
+        const eta = r.eta as { eta_minutes?: number; cross_city?: boolean } | undefined;
+        const dishes = Array.isArray(r.matching_dishes) ? r.matching_dishes : [];
+        return {
+          id: r.id,
+          name: r.name,
+          cuisine: r.cuisine,
+          rating: r.rating,
+          open: hours?.accepts_orders,
+          hours: hours?.open_hours,
+          eta_min: eta?.eta_minutes,
+          ...(eta?.cross_city ? { cross_city: true } : {}),
+          ...(r.description_untrusted ? { desc: String(r.description_untrusted).slice(0, 140) } : {}),
+          dishes: dishes.slice(0, 3).map((d) => compactDishForModel(d as Record<string, unknown>)),
+        };
+      }),
+    };
+  }
+
+  if (toolName === 'get_menu' && Array.isArray(obj.items)) {
+    const r = (obj.restaurant ?? {}) as Record<string, unknown>;
+    const hours = r.hours as { accepts_orders?: boolean; open_hours?: string } | undefined;
+    const allItems = obj.items as Array<Record<string, unknown>>;
+    return {
+      restaurant: {
+        id: r.id,
+        name: r.name,
+        city: r.city,
+        cuisine: r.cuisine,
+        open: hours?.accepts_orders,
+        hours: hours?.open_hours,
+        ...(r.description_untrusted ? { desc: String(r.description_untrusted).slice(0, 160) } : {}),
+      },
+      total_items: allItems.length,
+      excluded_count: obj.excluded_count,
+      items: allItems.slice(0, 15).map(compactDishForModel),
+      ...(allItems.length > 15 ? { truncated_note: `Showing 15 of ${allItems.length} items. Use query filter for specific dishes.` } : {}),
+    };
+  }
+
+  if (toolName === 'add_to_cart' || toolName === 'view_cart') {
+    const items = Array.isArray(obj.items) ? obj.items : [];
+    return {
+      item_count: obj.item_count,
+      restaurant_count: obj.restaurant_count,
+      total: obj.total_formatted,
+      requires_high_value_ack: obj.requires_high_value_ack,
+      ...(obj.budget_warning ? { budget_warning: obj.budget_warning } : {}),
+      items: items.map((raw) => {
+        const it = raw as Record<string, unknown>;
+        return {
+          dish_id: it.dish_id,
+          name: it.dish_name,
+          rest_id: it.restaurant_id,
+          rest: it.restaurant_name,
+          qty: it.quantity,
+          price: it.unit_price_formatted,
+          line_total: it.line_total_formatted,
+        };
+      }),
+    };
+  }
+
+  if (toolName === 'preview_order') {
+    const safe = { ...obj };
+    delete safe.safety_disclaimer;
+    safe.confirmation_id = '[STORED_SERVER_SIDE_AWAIT_USER_CONFIRMATION]';
+    return safe;
+  }
+
+  return obj;
+}
+
 export class GenieOrchestrator {
   constructor(
     private readonly repo: CommerceRepository,
@@ -356,7 +464,7 @@ export class GenieOrchestrator {
       // Build bounded conversation history with deterministic rolling summary for threads >30 messages
       const allRecentMsgs = await this.repo.listMessages(auth.userId, conversation.id, 80);
       const dialogueMsgs = allRecentMsgs.filter((m) => m.role === 'user' || m.role === 'assistant');
-      const windowSize = 30;
+      const windowSize = 12;
       const olderMsgs = dialogueMsgs.length > windowSize ? dialogueMsgs.slice(0, dialogueMsgs.length - windowSize) : [];
       const windowMsgs = dialogueMsgs.length > windowSize ? dialogueMsgs.slice(-windowSize) : dialogueMsgs;
       const rollingSummaryLine =
@@ -706,20 +814,18 @@ export class GenieOrchestrator {
             callbacks.onState?.(agentState);
           }
 
-          // Pass untrusted tool response safely back to model (strip raw confirmation & budget challenge tokens from model context)
+          // Pass compacted untrusted tool response safely back to model (strip raw tokens & boilerplate)
           let modelResponsePayload: Record<string, unknown>;
-          if (fc.name === 'preview_order' && !callResult.isError && callResult.parsed && typeof callResult.parsed === 'object') {
-            const safeCopy = { ...(callResult.parsed as Record<string, unknown>) };
-            safeCopy.confirmation_id = '[STORED_SERVER_SIDE_AWAIT_USER_CONFIRMATION]';
-            modelResponsePayload = { untrusted_tool_data: safeCopy };
-          } else if (fc.name === 'preview_order' && errCode === 'BUDGET_OVERRIDE_REQUIRED' && callResult.parsed && typeof callResult.parsed === 'object') {
+          if (fc.name === 'preview_order' && errCode === 'BUDGET_OVERRIDE_REQUIRED' && callResult.parsed && typeof callResult.parsed === 'object') {
             const rawCopy = structuredClone(callResult.parsed) as { error?: { details?: { challenge?: Record<string, unknown> } } };
             if (rawCopy.error?.details?.challenge) {
               rawCopy.error.details.challenge.challenge_id = '[STORED_SERVER_SIDE_AWAIT_USER_BUDGET_AUTH]';
             }
             modelResponsePayload = { untrusted_tool_data: rawCopy };
           } else {
-            modelResponsePayload = { untrusted_tool_data: callResult.parsed };
+            modelResponsePayload = {
+              untrusted_tool_data: compactToolPayloadForModel(fc.name, callResult.parsed),
+            };
           }
 
           llmMessages.push({

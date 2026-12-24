@@ -128,8 +128,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       if (active) setLoading(false);
     })();
+
+    // Keep token synced whenever Supabase automatically refreshes the session JWT (prevents 401 after 1h / hard refresh)
+    const { data: authSub } = supabaseClient
+      ? supabaseClient.auth.onAuthStateChange((event, session) => {
+          if (!active) return;
+          if (event === 'TOKEN_REFRESHED' && session?.access_token) {
+            localStorage.setItem(TOKEN_STORAGE_KEY, session.access_token);
+            setToken(session.access_token);
+          } else if (event === 'SIGNED_OUT') {
+            localStorage.removeItem(TOKEN_STORAGE_KEY);
+            setToken(null);
+            setProfile(null);
+            setCart(null);
+          }
+        })
+      : { data: { subscription: null } };
+
     return () => {
       active = false;
+      authSub?.subscription?.unsubscribe();
     };
   }, []);
 
