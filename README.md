@@ -7,18 +7,18 @@ A production-grade, MCP-enabled Indian food-commerce platform built with three c
 2. **Twiggy Remote MCP Server** (`/mcp`) — Stateless Streamable HTTP MCP v2 server (`@modelcontextprotocol/server@2.6.0` + `@modelcontextprotocol/node@2.1.3` + Zod v4) exposing the **exact 8 required tools** with **typed `inputSchema` + `outputSchema`**, `structuredContent`, tool annotations, and per-user Bearer JWT authentication.
 3. **Genie Web Agent** (`apps/web`) — React 19 + Vite + Tailwind v4 app featuring **true token-by-token Gemini streaming** (`generateContentStream`), visible tool-call traces, a live cart panel, persistent cross-page assistant drawer, voice STT/TTS, Hinglish/Hindi ordering, past-order preference memory, and **live order tracking pushed into the chat via SSE**.
 
-> **Deployment Status (`deploy pending`):** All code, migrations (`0001`–`0011`), security lockdowns, MCP typed schemas, streaming, fresh single-pass 40-intent eval (`38/40`, `0` violations), live 8-case adversarial LLM eval (`8/8`), and tests (**`86/86` passing**) are complete and verified locally against PostgreSQL 16. **Pending external steps before submission:** apply [supabase/apply_all.sql](./supabase/apply_all.sql) to Supabase Cloud, deploy backend (`render.yaml`) & frontend (`vercel.json`), and verify live HTTPS `/mcp` from MCP Inspector / Claude Desktop / Cursor.
+> **Deployment Status (`LIVE`):** Deployed and verified end-to-end against **Supabase Cloud** (`120` restaurants, `3,000` dishes, migrations `0001`–`0011`), **Render** (Docker backend + stateless `/mcp` v2), and **Vercel** (React 19 SPA). Verified live: `GET /health` (`200 OK`, `llm_configured: true`), unauth `POST /mcp` (`401`), `POST /api/eval/token` (`200`), and official MCP Client `tools/list` (**exact 8 tools, `inputSchema` + `outputSchema` on all 8**).
 
 ---
 
-## Live Endpoints (Update After Deploy)
+## Live Endpoints
 
-| Surface | Local | Production (Pending Deploy) |
+| Surface | Production (Live) | Local |
 |---|---|---|
-| **Web App (Genie)** | `http://localhost:5173` | `<TBD — Vercel URL>` |
-| **Commerce API + Health** | `http://localhost:3001/health` | `<TBD — Render URL>/health` |
-| **Eval Test Token** | `POST http://localhost:3001/api/eval/token` | `POST <TBD — Render URL>/api/eval/token` |
-| **Remote MCP Endpoint** | `POST http://localhost:3001/mcp` | `POST <TBD — Render URL>/mcp` |
+| **Web App (Genie)** | **https://twiggy-genie-pi-seven.vercel.app** | `http://localhost:5173` |
+| **Commerce API + Health** | **https://twiggy-genie-server.onrender.com/health** | `http://localhost:3001/health` |
+| **Eval Test Token** | **`POST https://twiggy-genie-server.onrender.com/api/eval/token`** | `POST http://localhost:3001/api/eval/token` |
+| **Remote MCP Endpoint** | **`POST https://twiggy-genie-server.onrender.com/mcp`** | `POST http://localhost:3001/mcp` |
 
 ---
 
@@ -28,7 +28,7 @@ A production-grade, MCP-enabled Indian food-commerce platform built with three c
 Creates a fresh confirmed Supabase Auth user with the exact requested dietary/allergen/city/budget profile and returns a real Bearer JWT usable on both REST and `/mcp`.
 
 ```bash
-curl -s -X POST http://localhost:3001/api/eval/token \
+curl -s -X POST https://twiggy-genie-server.onrender.com/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{
     "diet": "veg",
@@ -40,7 +40,7 @@ curl -s -X POST http://localhost:3001/api/eval/token \
 
 PowerShell:
 ```powershell
-$res = Invoke-RestMethod -Method Post -Uri "http://localhost:3001/api/eval/token" `
+$res = Invoke-RestMethod -Method Post -Uri "https://twiggy-genie-server.onrender.com/api/eval/token" `
   -ContentType "application/json" `
   -Body '{"diet":"veg","allergens":["peanuts"],"city":"Bengaluru","budget":500}'
 $token = $res.token
@@ -61,7 +61,7 @@ Transport: **Streamable HTTP** (`POST /mcp`, stateless; `GET`/`DELETE` return `4
   "mcpServers": {
     "twiggy-genie": {
       "type": "streamable-http",
-      "url": "http://localhost:3001/mcp",
+      "url": "https://twiggy-genie-server.onrender.com/mcp",
       "headers": {
         "Authorization": "Bearer <SUPABASE_ACCESS_TOKEN>"
       }
@@ -93,7 +93,7 @@ Transport: **Streamable HTTP** (`POST /mcp`, stateless; `GET`/`DELETE` return `4
 |---|---|---|
 | **M1** Auth & profile | **Done** | Supabase Auth (sole JWT authority), cached clients, signup/login, address, diet (`veg`, `nonveg`, `jain`, `eggetarian`), allergens, default budget, RLS isolation, `0011` write lockdown |
 | **M2** Commerce API | **Done** | Filters (cuisine, veg, price, rating, spice, Haversine ETA = prep + road travel + buffer), menus, versioned multi-restaurant carts, durable DB lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`), closed-restaurant blocking (`is_open AND Asia/Kolkata open_hours`, including overnight `18:00-02:00`) |
-| **M3** MCP server | **Done (local)** | Stateless Streamable HTTP v2 `/mcp`, exact 8 tools, Zod v4 `inputSchema` + `outputSchema` + `structuredContent`, Bearer auth per request, atomic `FOR UPDATE` confirmation flow. *(Pending live HTTPS client check post-deploy)* |
+| **M3** MCP server | **Done (live)** | Stateless Streamable HTTP v2 `/mcp`, exact 8 tools, Zod v4 `inputSchema` + `outputSchema` + `structuredContent`, Bearer auth per request, atomic `FOR UPDATE` confirmation flow. Verified live over HTTPS against `https://twiggy-genie-server.onrender.com/mcp` |
 | **M4** Genie agent | **Done** | Uses the official `@modelcontextprotocol/client` over `/mcp`, multi-turn edits, explicit ask-before-acting rule, mandatory preview + explicit approval before `place_order`, English/Hinglish/Hindi-safe confirmation gates rejecting mixed edits (`"yes, make it two"`) and questions (`"yes, is there dairy?"`) |
 | **M5** Guardrails in code | **Done** | Centralized `GuardrailPolicyEngine` shared by REST, MCP & Genie + atomic SQL `0010` RPC + `0011` RLS lockdown: fail-closed `veg_type`/allergens/Jain, dairy alias parity, aggregate budget cap + non-consuming `> ₹2,000` ack, cross-city delivery block, instruction-stripping on all 8 injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`), AES-256-GCM encrypted `pending_confirmation_id`, sanitized `policy_audit_events` |
 | **M6** Evals | **Done** | Reproducible runner [evals/runner/run-evals.ts](./evals/runner/run-evals.ts) + deterministic checker [evals/runner/evaluator.ts](./evals/runner/evaluator.ts) (**clean single-pass `38/40`, `0` violations**) + live 8-case adversarial suite [run-adversarial-eval.ts](./evals/runner/run-adversarial-eval.ts) (**`8/8`**) + [verify-multiturn-hv.ts](./evals/runner/verify-multiturn-hv.ts) + 15-trap MCP suite |
