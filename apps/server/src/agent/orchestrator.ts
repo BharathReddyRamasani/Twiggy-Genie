@@ -212,9 +212,9 @@ function compactToolPayloadForModel(toolName: string, parsed: unknown): unknown 
       city: obj.city,
       total: obj.total_matching_restaurants,
       ...(obj.availability_hint ? { availability_hint: obj.availability_hint } : {}),
-      restaurants: obj.restaurants.slice(0, 6).map((raw) => {
+      restaurants: obj.restaurants.slice(0, 4).map((raw) => {
         const r = raw as Record<string, unknown>;
-        const hours = r.hours as { accepts_orders?: boolean; open_hours?: string } | undefined;
+        const hours = r.hours as { accepts_orders?: boolean } | undefined;
         const eta = r.eta as { eta_minutes?: number; cross_city?: boolean } | undefined;
         const dishes = Array.isArray(r.matching_dishes) ? r.matching_dishes : [];
         return {
@@ -223,11 +223,9 @@ function compactToolPayloadForModel(toolName: string, parsed: unknown): unknown 
           cuisine: r.cuisine,
           rating: r.rating,
           open: hours?.accepts_orders,
-          hours: hours?.open_hours,
           eta_min: eta?.eta_minutes,
           ...(eta?.cross_city ? { cross_city: true } : {}),
-          ...(r.description_untrusted ? { desc: String(r.description_untrusted).slice(0, 140) } : {}),
-          dishes: dishes.slice(0, 3).map((d) => compactDishForModel(d as Record<string, unknown>)),
+          dishes: dishes.slice(0, 2).map((d) => compactDishForModel(d as Record<string, unknown>)),
         };
       }),
     };
@@ -235,7 +233,7 @@ function compactToolPayloadForModel(toolName: string, parsed: unknown): unknown 
 
   if (toolName === 'get_menu' && Array.isArray(obj.items)) {
     const r = (obj.restaurant ?? {}) as Record<string, unknown>;
-    const hours = r.hours as { accepts_orders?: boolean; open_hours?: string } | undefined;
+    const hours = r.hours as { accepts_orders?: boolean } | undefined;
     const allItems = obj.items as Array<Record<string, unknown>>;
     return {
       restaurant: {
@@ -244,13 +242,10 @@ function compactToolPayloadForModel(toolName: string, parsed: unknown): unknown 
         city: r.city,
         cuisine: r.cuisine,
         open: hours?.accepts_orders,
-        hours: hours?.open_hours,
-        ...(r.description_untrusted ? { desc: String(r.description_untrusted).slice(0, 160) } : {}),
       },
       total_items: allItems.length,
-      excluded_count: obj.excluded_count,
-      items: allItems.slice(0, 15).map(compactDishForModel),
-      ...(allItems.length > 15 ? { truncated_note: `Showing 15 of ${allItems.length} items. Use query filter for specific dishes.` } : {}),
+      items: allItems.slice(0, 10).map(compactDishForModel),
+      ...(allItems.length > 10 ? { note: `Showing 10/${allItems.length}; pass query to filter.` } : {}),
     };
   }
 
