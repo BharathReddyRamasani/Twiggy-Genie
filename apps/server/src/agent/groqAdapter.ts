@@ -110,11 +110,11 @@ export class GroqLlmAdapter implements LlmAdapter {
 
   constructor(
     apiKey: string | undefined,
-    model = 'llama-3.3-70b-versatile',
+    model = 'openai/gpt-oss-120b',
     baseUrl = 'https://api.groq.com/openai/v1/chat/completions'
   ) {
     this.apiKey = apiKey?.trim() || undefined;
-    this.model = model.trim() || 'llama-3.3-70b-versatile';
+    this.model = model.trim() || 'openai/gpt-oss-120b';
     this.baseUrl = baseUrl;
   }
 
