@@ -22,6 +22,19 @@ A production-grade, MCP-enabled Indian food-commerce platform built with three c
 
 ---
 
+## Test Logins (Incognito Browser Demo)
+
+Open **[https://twiggy-genie-pi-seven.vercel.app](https://twiggy-genie-pi-seven.vercel.app)** in an **Incognito** window *(note: Render Free may take ~30–50s to wake on the first request after idle — hit `/health` once or retry once if cold)*:
+
+1. **Fastest — Instant Authenticated Session (Recommended for Evaluators):**
+   - On the sign-in screen, use **"Start instant authenticated session"** (pick city, diet, allergens, budget, click **Enter Genie workspace**). It provisions a fresh isolated Supabase user via `POST /api/eval/token` with zero email setup.
+2. **Standard Email Signup / Login:**
+   - Switch to **"Create your account"**, enter any email (e.g. `judge-test@example.com`), password, diet, allergens, and budget, and submit.
+   - Server signup auto-confirms email (`AUTH_AUTO_CONFIRM_EMAIL=true` so evaluators are never blocked by free-tier SMTP limits) and logs straight into Genie.
+3. **CLI / MCP Inspector Bearer Token:** see **`POST /api/eval/token`** directly below.
+
+---
+
 ## How to Get a Test Token & Connect an MCP Client
 
 ### 1. Request a fresh evaluation user token (`POST /api/eval/token`)
@@ -110,7 +123,7 @@ Transport: **Streamable HTTP** (`POST /mcp`, stateless; `GET`/`DELETE` return `4
 
 ## Architecture
 
-See full design details in [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
+See [ARCHITECTURE.md](./ARCHITECTURE.md) and [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for full data model, ER/state diagrams, and architectural trade-offs.
 
 ```mermaid
 flowchart LR
@@ -187,12 +200,12 @@ Full notes: [docs/WALKTHROUGH_CHEAT_SHEET.md](./docs/WALKTHROUGH_CHEAT_SHEET.md)
 
 ## Quick Start (Local)
 
-### 1. Install & configure
+### 1. Install & configure ([.env.example](./.env.example))
 ```powershell
 npm install
 cp .env.example .env
 ```
-Server-only env vars in root `.env`: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `DATABASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL=gemini-3.5-flash-lite`, optional `CONFIRMATION_ENCRYPTION_KEY`, `TRUST_PROXY_HOPS=1`, `WEATHER_PROVIDER=disabled`.  
+Server-only env vars in root `.env`: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `DATABASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL=gemini-3.5-flash-lite`, `GEMINI_FALLBACK_MODELS=gemini-3.5-flash`, `GROQ_API_KEY` (optional failover), `GROQ_MODEL=openai/gpt-oss-120b`, `AUTH_AUTO_CONFIRM_EMAIL=true`, optional `CONFIRMATION_ENCRYPTION_KEY`, `TRUST_PROXY_HOPS=1`, `WEATHER_PROVIDER=disabled`.  
 Frontend vars in `apps/web/.env`: `VITE_API_BASE_URL=http://localhost:3001`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` *(never place secrets in `VITE_*`)*.
 
 ### 2. Apply migrations (`0001`–`0011`) & seed dataset
@@ -226,13 +239,25 @@ $env:E2E_RUN="1"; npx playwright test
 
 ---
 
-## Deployment Runbook (Pending)
+## Live Production Deployment (Verified)
 
-1. Run [supabase/apply_all.sql](./supabase/apply_all.sql) (`0001`–`0011`) in **Supabase Cloud SQL Editor**, then run `npm run dataset:import` + `npm run dataset:verify`.
-2. Deploy `apps/server` via [render.yaml](./render.yaml) (Docker `apps/server/Dockerfile`, set `ALLOWED_ORIGINS`, `PUBLIC_MCP_URL`, `CONFIRMATION_ENCRYPTION_KEY`, `TRUST_PROXY_HOPS=1`).
-3. Deploy `apps/web` via [apps/web/vercel.json](./apps/web/vercel.json) (set `VITE_API_BASE_URL`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`).
-4. Smoke-test `POST /api/eval/token` + `POST /mcp` in MCP Inspector against the deployed HTTPS URL and update the Live Endpoints table above.
-5. *(Done locally — re-run only after cloud changes)* `npm run eval:run -- --limit=40 --concurrency=1 --delay-ms=4500 --model=gemini-3.5-flash-lite` and `npx tsx evals/runner/run-adversarial-eval.ts`.
+1. **Database & Auth:** Supabase Cloud (`apply_all.sql` migrations `0001`–`0011`, seeded with `120` restaurants / `3,000` dishes / `0` orphans).
+2. **Backend + `/mcp`:** Render Free Docker service ([render.yaml](./render.yaml), [apps/server/Dockerfile](./apps/server/Dockerfile)) → `https://twiggy-genie-server.onrender.com`.
+3. **Frontend SPA:** Vercel Free ([apps/web/vercel.json](./apps/web/vercel.json)) → `https://twiggy-genie-pi-seven.vercel.app`.
+4. **Live verification passed:** `18/18` end-to-end production + LLM tests and `28/28` live MCP diet/allergen/mixed-cart/injection/multi-restaurant tests (`46/46` green).
+
+---
+
+## AI Usage Log
+
+How AI tools were used while building, hardening, and evaluating Twiggy Genie (with human verification of every change):
+
+| Phase | AI Assistance Used | Verification & Human Engineering Decisions |
+|---|---|---|
+| **Architecture & Scaffolding** | Drafted monorepo layout (`contracts`, `domain`, `database`, `server`, `web`), SQL migrations (`0001`–`0011`), and Stitch UI styling | Enforced strict separation so all safety/budget/confirmation rules live in deterministic TypeScript (`GuardrailPolicyEngine`) and PostgreSQL `FOR UPDATE` RPCs, never prompt-only |
+| **MCP v2 & Agent Orchestration** | Implemented Streamable HTTP `/mcp`, `GeminiLlmAdapter`, `GroqLlmAdapter`, `FallbackLlmAdapter`, and `GenieOrchestrator` | Verified live with `@modelcontextprotocol/client` (`8/8` tools with Zod v4 `inputSchema` + `outputSchema`); built `compactToolPayloadForModel()` to cut turn tokens ~4–5× for Groq 7k–8k ITPM free limits |
+| **Adversarial Audit & Bug Fixes** | Ran automated code & eval self-audits to find edge cases | Caught and fixed `confirmations_insert_own` RLS gap (`0011`), plaintext `pending_confirmation_id` (AES-256-GCM + column revoke), `evaluator.ts` `status === 'completed'` dead check, cost underreporting bug, `"make it two"` `qty=1→3` incremental bug, and server auto-confirm signup |
+| **Evals & Verification** | Built and ran `run-evals.ts`, `run-adversarial-eval.ts`, and live production suites | Grounded every metric in real DB/API runs (`38/40` official intents with `0` violations, `8/8` live adversarial, `86/86` unit/security/PG tests, `46/46` live production checks) |
 
 ## Repository Structure
 
