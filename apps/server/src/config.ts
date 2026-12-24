@@ -49,7 +49,7 @@ const EnvSchema = z.object({
   GEMINI_MODEL: z.string().default('gemini-3.5-flash-lite'),
   GEMINI_FALLBACK_MODELS: z.string().default('gemini-3.5-flash'),
   GROQ_API_KEY: z.string().optional(),
-  GROQ_MODEL: z.string().default('qwen/qwen3.8-27b'),
+  GROQ_MODEL: z.string().default('openai/gpt-oss-120b'),
   AGENT_MAX_TOOL_STEPS: z.coerce.number().int().min(1).max(15).default(8),
   AGENT_TIMEOUT_MS: z.coerce.number().int().min(5000).max(120000).default(45000),
 
