@@ -196,7 +196,9 @@ export class AuthService {
     const email = input.email.trim().toLowerCase();
     const normalizedAllergens = normalizeAllergenList(input.allergens);
     const budgetPaise = input.budget !== undefined ? rupeesToPaise(input.budget) : null;
-    const autoConfirm = this.config.env.NODE_ENV !== 'production';
+    // admin.auth.admin.createUser never sends a confirmation email automatically;
+    // default auto-confirm true (disable via AUTH_AUTO_CONFIRM_EMAIL=false when custom SMTP signup is used).
+    const autoConfirm = this.config.env.AUTH_AUTO_CONFIRM_EMAIL;
 
     const admin = this.getAdminClient();
 

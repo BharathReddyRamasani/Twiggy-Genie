@@ -52,6 +52,10 @@ const EnvSchema = z.object({
 
   // Configurable per-client rate limit for POST /api/eval/token (no EVAL_TOKEN_SECRET required)
   EVAL_TOKEN_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).max(1000).default(120),
+  AUTH_AUTO_CONFIRM_EMAIL: z
+    .string()
+    .optional()
+    .transform((v) => v !== 'false' && v !== '0'),
   CONFIRMATION_ENCRYPTION_KEY: z.string().min(16).optional(),
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(5).default(1),
 
