@@ -9,15 +9,85 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 54322:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+      TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
+
       - run: npm ci
-      - run: npm --workspace=@twiggy/contracts run build && npm --workspace=@twiggy/domain run build && npm --workspace=@twiggy/database run build && npm --workspace=@twiggy/server run build
-      - run: npm run typecheck
-      - run: npx tsx --test tests/unit/domain.test.ts tests/unit/agent-state-machine.test.ts tests/security/guardrails.test.ts tests/security/policy-engine.test.ts tests/security/production-hardening.test.ts tests/unit/bonus-features.test.ts tests/unit/mixed-cart-and-provenance.test.ts tests/unit/batch-a-hardening.test.ts tests/unit/batch-b-and-voice.test.ts tests/unit/final-hardening.test.ts
-      - run: npm run eval:run -- --dry-run --limit=10
-      - run: npm --workspace=@twiggy/web run build
+
+      - name: Fetch official challenge dataset
+        run: |
+          mkdir -p .work/dataset
+          curl -fsSL "https://d2ufls9ug2ki79.cloudfront.net/uploaded/1797832421911-twiggy_genie_v1.zip" -o /tmp/twiggy_genie_v1.zip
+          unzip -oq /tmp/twiggy_genie_v1.zip -d .work/dataset
+          test -f .work/dataset/twiggy_genie_v1/restaurants.json
+          test -f .work/dataset/twiggy_genie_v1/dishes.json
+
+      - name: Bootstrap Postgres 16 & apply migrations 0001-0011
+        run: |
+          command -v psql >/dev/null || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/local-pg-bootstrap.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f supabase/apply_all.sql
+
+      - name: Build packages & server
+        run: |
+          npm --workspace=@twiggy/contracts run build
+          npm --workspace=@twiggy/domain run build
+          npm --workspace=@twiggy/database run build
+          npm --workspace=@twiggy/server run build
+
+      - name: Import & verify dataset
+        run: |
+          npm run dataset:import
+          npm run dataset:verify
+
+      - name: Typecheck all workspaces & E2E spec
+        run: |
+          npm run typecheck
+          npx tsc -p tests/e2e/tsconfig.json --noEmit
+
+      - name: Run full test suite (unit, security, PG 16 & 15 hidden MCP traps)
+        run: |
+          npx tsx --test \
+            tests/unit/domain.test.ts \
+            tests/unit/agent-state-machine.test.ts \
+            tests/security/guardrails.test.ts \
+            tests/security/policy-engine.test.ts \
+            tests/security/production-hardening.test.ts \
+            tests/unit/bonus-features.test.ts \
+            tests/unit/mixed-cart-and-provenance.test.ts \
+            tests/unit/batch-a-hardening.test.ts \
+            tests/unit/batch-b-and-voice.test.ts \
+            tests/unit/final-hardening.test.ts \
+            tests/integration/multi-restaurant-checkout.test.ts \
+            tests/integration/hidden-mcp-traps.test.ts
+
+      - name: Eval runner dry-run sanity check
+        run: npm run eval:run -- --dry-run --limit=10
+
+      - name: Production frontend build
+        run: npm --workspace=@twiggy/web run build
