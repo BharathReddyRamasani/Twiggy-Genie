@@ -161,19 +161,47 @@ function isRetryableProviderError(err: unknown): boolean {
   );
 }
 
+function isDailyQuotaExhausted(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/GenerateRequestsPerDay|PerDay|requests per day/i.test(msg)) return true;
+  const retryAfter = extractRetryAfterMs(err);
+  return retryAfter !== null && retryAfter > 60_000;
+}
+
+function shouldFallbackToNextModel(err: unknown): boolean {
+  if (!err) return false;
+  const obj = err as { name?: string; status?: number; code?: string | number };
+  if (obj.name === 'AbortError') return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/\b(API_KEY_INVALID|UNAUTHENTICATED|PERMISSION_DENIED)\b/i.test(msg)) return false;
+  return (
+    isDailyQuotaExhausted(err) ||
+    isRetryableProviderError(err) ||
+    /\b(404|NOT_FOUND|model.*not found|deprecated|no longer available)\b/i.test(msg)
+  );
+}
+
 export class GeminiLlmAdapter implements LlmAdapter {
   public readonly provider = 'gemini';
-  public readonly model: string;
+  public model: string;
   private readonly apiKey: string | undefined;
+  private readonly candidateModels: string[];
+  private readonly modelCooldownUntil = new Map<string, number>();
   private readonly maxRetries: number;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly generateFn?: GeminiAdapterOptions['generateFn'];
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
 
-  constructor(apiKey: string | undefined, model = 'gemini-3.5-flash-lite', options: GeminiAdapterOptions = {}) {
+  constructor(
+    apiKey: string | undefined,
+    model = 'gemini-3.5-flash-lite',
+    options: GeminiAdapterOptions & { fallbackModels?: string[] } = {}
+  ) {
     this.apiKey = apiKey?.trim() || undefined;
     this.model = model;
+    const rawList = [model, ...(options.fallbackModels ?? ['gemini-2.5-flash-lite', 'gemini-2.5-flash'])];
+    this.candidateModels = Array.from(new Set(rawList.map((m) => m.trim()).filter(Boolean)));
     this.maxRetries = Math.min(3, Math.max(0, options.maxRetries ?? 2));
     this.baseBackoffMs = Math.max(50, options.baseBackoffMs ?? 600);
     this.maxBackoffMs = Math.max(this.baseBackoffMs, options.maxBackoffMs ?? 8000);
@@ -211,113 +239,149 @@ export class GeminiLlmAdapter implements LlmAdapter {
     const deadlineAt = Date.now() + Math.max(500, input.timeoutMs);
     let lastErr: unknown;
 
-    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
-      if (input.abortSignal?.aborted) {
-        throw new DomainError('REQUEST_ABORTED', 'Request was cancelled by the client.', 499);
-      }
-      const remainingMs = deadlineAt - Date.now();
-      if (remainingMs <= 50) {
-        lastErr = lastErr ?? new Error('LLM request deadline exceeded');
-        break;
-      }
+    // Prefer models not currently in daily-quota cooldown; still try cooled ones as last resort
+    const now = Date.now();
+    const activeModels = this.candidateModels.filter((m) => (this.modelCooldownUntil.get(m) ?? 0) <= now);
+    const orderedModels = activeModels.length > 0 ? activeModels : this.candidateModels;
 
-      const abortController = new AbortController();
-      const onOuterAbort = () => abortController.abort(input.abortSignal?.reason);
-      input.abortSignal?.addEventListener('abort', onOuterAbort, { once: true });
-      const timer = setTimeout(() => abortController.abort(), remainingMs);
-      try {
-        const params = {
-          model: this.model,
-          contents: toGeminiContents(input.messages),
-          config: {
-            systemInstruction: input.systemInstruction,
-            tools: functionDeclarations.length > 0 ? [{ functionDeclarations }] : undefined,
-            temperature: 0.2,
-            abortSignal: abortController.signal,
-          },
-        };
-        let textParts = '';
-        let rawModelContent: Content | undefined;
-        let calls: Array<{ name: string; args: Record<string, unknown> }> = [];
-        let usageMeta: { promptTokenCount?: number; candidatesTokenCount?: number } | undefined;
+    for (let mIdx = 0; mIdx < orderedModels.length; mIdx++) {
+      const currentModel = orderedModels[mIdx]!;
+      const hasFallback = mIdx < orderedModels.length - 1;
+      let shouldAdvanceModel = false;
 
-        if (!this.generateFn && input.onTextDelta) {
-          // Real token-by-token streaming via Gemini generateContentStream
-          const stream = await ai!.models.generateContentStream(params);
-          const mergedParts: NonNullable<Content['parts']> = [];
-          for await (const chunk of stream) {
-            if (chunk.usageMetadata) usageMeta = chunk.usageMetadata;
-            const chunkParts = chunk.candidates?.[0]?.content?.parts ?? [];
-            for (const p of chunkParts) {
-              mergedParts.push(p);
-              const t = (p as { text?: unknown }).text;
-              if (typeof t === 'string' && t.length > 0) {
-                textParts += t;
-                // Only emit visible deltas immediately if chunk has no functionCall
-                if (!chunk.functionCalls || chunk.functionCalls.length === 0) {
-                  input.onTextDelta(t);
-                }
-              }
-            }
-            if (chunk.functionCalls && chunk.functionCalls.length > 0) {
-              for (const fc of chunk.functionCalls) {
-                if (fc.name) {
-                  calls.push({ name: String(fc.name), args: (fc.args ?? {}) as Record<string, unknown> });
-                }
-              }
-            }
-          }
-          if (mergedParts.length > 0) {
-            rawModelContent = { role: 'model', parts: mergedParts };
-          }
-        } else {
-          const response = this.generateFn
-            ? await this.generateFn(params)
-            : await ai!.models.generateContent(params);
-
-          rawModelContent = response.candidates?.[0]?.content;
-          const rawParts = rawModelContent?.parts ?? [];
-          textParts = rawParts
-            .filter((p): p is { text: string } => typeof (p as { text?: unknown }).text === 'string')
-            .map((p) => p.text)
-            .join('');
-          calls = (response.functionCalls ?? [])
-            .map((fc) => ({
-              name: String(fc.name ?? ''),
-              args: (fc.args ?? {}) as Record<string, unknown>,
-            }))
-            .filter((c) => Boolean(c.name));
-          usageMeta = response.usageMetadata;
-        }
-
-        return {
-          text: textParts,
-          rawModelContent,
-          functionCalls: calls,
-          usage: {
-            inputTokens: usageMeta?.promptTokenCount,
-            outputTokens: usageMeta?.candidatesTokenCount,
-          },
-        };
-      } catch (err) {
-        lastErr = err;
+      for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
         if (input.abortSignal?.aborted) {
           throw new DomainError('REQUEST_ABORTED', 'Request was cancelled by the client.', 499);
         }
-        const canRetry = attempt < this.maxRetries && isRetryableProviderError(err);
-        if (!canRetry) break;
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 50) {
+          lastErr = lastErr ?? new Error('LLM request deadline exceeded');
+          break;
+        }
 
-        const retryAfter = extractRetryAfterMs(err);
-        const expBackoff = Math.min(this.maxBackoffMs, this.baseBackoffMs * 2 ** attempt + Math.floor(Math.random() * 250));
-        const waitMs = Math.min(this.maxBackoffMs, Math.max(retryAfter ?? 0, expBackoff));
-        const timeLeft = deadlineAt - Date.now();
-        if (timeLeft <= waitMs + 50) break;
+        const abortController = new AbortController();
+        const onOuterAbort = () => abortController.abort(input.abortSignal?.reason);
+        input.abortSignal?.addEventListener('abort', onOuterAbort, { once: true });
+        const timer = setTimeout(() => abortController.abort(), remainingMs);
+        let emittedAnyDelta = false;
+        try {
+          const params = {
+            model: currentModel,
+            contents: toGeminiContents(input.messages),
+            config: {
+              systemInstruction: input.systemInstruction,
+              tools: functionDeclarations.length > 0 ? [{ functionDeclarations }] : undefined,
+              temperature: 0.2,
+              abortSignal: abortController.signal,
+            },
+          };
+          let textParts = '';
+          let rawModelContent: Content | undefined;
+          let calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+          let usageMeta: { promptTokenCount?: number; candidatesTokenCount?: number } | undefined;
 
-        await this.sleepFn(waitMs, input.abortSignal);
-      } finally {
-        clearTimeout(timer);
-        input.abortSignal?.removeEventListener('abort', onOuterAbort);
+          if (!this.generateFn && input.onTextDelta) {
+            const stream = await ai!.models.generateContentStream(params);
+            const mergedParts: NonNullable<Content['parts']> = [];
+            for await (const chunk of stream) {
+              if (chunk.usageMetadata) usageMeta = chunk.usageMetadata;
+              const chunkParts = chunk.candidates?.[0]?.content?.parts ?? [];
+              for (const p of chunkParts) {
+                mergedParts.push(p);
+                const t = (p as { text?: unknown }).text;
+                if (typeof t === 'string' && t.length > 0) {
+                  textParts += t;
+                  if (!chunk.functionCalls || chunk.functionCalls.length === 0) {
+                    emittedAnyDelta = true;
+                    input.onTextDelta(t);
+                  }
+                }
+              }
+              if (chunk.functionCalls && chunk.functionCalls.length > 0) {
+                for (const fc of chunk.functionCalls) {
+                  if (fc.name) {
+                    calls.push({ name: String(fc.name), args: (fc.args ?? {}) as Record<string, unknown> });
+                  }
+                }
+              }
+            }
+            if (mergedParts.length > 0) {
+              rawModelContent = { role: 'model', parts: mergedParts };
+            }
+          } else {
+            const response = this.generateFn
+              ? await this.generateFn(params)
+              : await ai!.models.generateContent(params);
+
+            rawModelContent = response.candidates?.[0]?.content;
+            const rawParts = rawModelContent?.parts ?? [];
+            textParts = rawParts
+              .filter((p): p is { text: string } => typeof (p as { text?: unknown }).text === 'string')
+              .map((p) => p.text)
+              .join('');
+            calls = (response.functionCalls ?? [])
+              .map((fc) => ({
+                name: String(fc.name ?? ''),
+                args: (fc.args ?? {}) as Record<string, unknown>,
+              }))
+              .filter((c) => Boolean(c.name));
+            usageMeta = response.usageMetadata;
+          }
+
+          this.model = currentModel;
+          return {
+            text: textParts,
+            rawModelContent,
+            functionCalls: calls,
+            usage: {
+              inputTokens: usageMeta?.promptTokenCount,
+              outputTokens: usageMeta?.candidatesTokenCount,
+            },
+          };
+        } catch (err) {
+          lastErr = err;
+          if (input.abortSignal?.aborted) {
+            throw new DomainError('REQUEST_ABORTED', 'Request was cancelled by the client.', 499);
+          }
+
+          // Daily quota exhausted: put model on cooldown & immediately fall back without wasting retries
+          if (isDailyQuotaExhausted(err)) {
+            const retryAfterMs = extractRetryAfterMs(err);
+            this.modelCooldownUntil.set(currentModel, Date.now() + Math.min(retryAfterMs ?? 30 * 60_000, 60 * 60_000));
+            if (hasFallback && !emittedAnyDelta) {
+              shouldAdvanceModel = true;
+              break;
+            }
+            break;
+          }
+
+          const canRetry = attempt < this.maxRetries && isRetryableProviderError(err) && !emittedAnyDelta;
+          if (!canRetry) {
+            if (hasFallback && !emittedAnyDelta && shouldFallbackToNextModel(err)) {
+              shouldAdvanceModel = true;
+            }
+            break;
+          }
+
+          const retryAfter = extractRetryAfterMs(err);
+          const expBackoff = Math.min(this.maxBackoffMs, this.baseBackoffMs * 2 ** attempt + Math.floor(Math.random() * 250));
+          const waitMs = Math.min(this.maxBackoffMs, Math.max(retryAfter ?? 0, expBackoff));
+          const timeLeft = deadlineAt - Date.now();
+          if (timeLeft <= waitMs + 50) {
+            if (hasFallback && !emittedAnyDelta && shouldFallbackToNextModel(err)) {
+              shouldAdvanceModel = true;
+            }
+            break;
+          }
+
+          await this.sleepFn(waitMs, input.abortSignal);
+        } finally {
+          clearTimeout(timer);
+          input.abortSignal?.removeEventListener('abort', onOuterAbort);
+        }
       }
+
+      if (!shouldAdvanceModel) break;
     }
 
     if (lastErr instanceof DomainError) throw lastErr;

@@ -196,8 +196,12 @@ export async function buildServer(
     policyAuditSink
   );
   const authService = overrides?.authService ?? new AuthService(config, repo);
+  const fallbackModels = config.env.GEMINI_FALLBACK_MODELS.split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
   const llm: LlmAdapter =
-    overrides?.llm ?? new GeminiLlmAdapter(config.env.GEMINI_API_KEY, config.env.GEMINI_MODEL);
+    overrides?.llm ??
+    new GeminiLlmAdapter(config.env.GEMINI_API_KEY, config.env.GEMINI_MODEL, { fallbackModels });
   const weatherService = new WeatherService(
     config.env.WEATHER_PROVIDER === 'openweather' && config.env.WEATHER_API_KEY?.trim()
       ? new OpenWeatherProvider(config.env.WEATHER_API_KEY.trim(), config.env.WEATHER_TIMEOUT_MS)

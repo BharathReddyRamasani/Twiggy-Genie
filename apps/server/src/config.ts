@@ -47,6 +47,7 @@ const EnvSchema = z.object({
   LLM_PROVIDER: z.enum(['gemini']).default('gemini'),
   GEMINI_API_KEY: z.string().optional(),
   GEMINI_MODEL: z.string().default('gemini-3.5-flash-lite'),
+  GEMINI_FALLBACK_MODELS: z.string().default('gemini-2.5-flash-lite,gemini-2.5-flash'),
   AGENT_MAX_TOOL_STEPS: z.coerce.number().int().min(1).max(15).default(8),
   AGENT_TIMEOUT_MS: z.coerce.number().int().min(5000).max(120000).default(45000),
 
