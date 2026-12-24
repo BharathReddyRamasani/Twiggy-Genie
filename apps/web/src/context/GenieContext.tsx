@@ -459,7 +459,7 @@ export function GenieProvider({ children }: { children: React.ReactNode }) {
         if ((err as { name?: string })?.name === 'AbortError') return;
         const msg =
           err instanceof Error && /failed to fetch/i.test(err.message)
-            ? 'Could not reach the Twiggy Genie server (network or CORS error). Make sure the backend is running on http://localhost:3001 and try again.'
+            ? 'Could not reach the Twiggy Genie server (network error or server waking up). Please wait a few seconds and try again.'
             : err instanceof Error
               ? err.message
               : 'Unexpected network error while contacting Genie.';
