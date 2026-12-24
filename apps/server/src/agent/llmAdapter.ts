@@ -200,7 +200,7 @@ export class GeminiLlmAdapter implements LlmAdapter {
   ) {
     this.apiKey = apiKey?.trim() || undefined;
     this.model = model;
-    const rawList = [model, ...(options.fallbackModels ?? ['gemini-2.5-flash-lite', 'gemini-2.5-flash'])];
+    const rawList = [model, ...(options.fallbackModels ?? ['gemini-3.5-flash'])];
     this.candidateModels = Array.from(new Set(rawList.map((m) => m.trim()).filter(Boolean)));
     this.maxRetries = Math.min(3, Math.max(0, options.maxRetries ?? 2));
     this.baseBackoffMs = Math.max(50, options.baseBackoffMs ?? 600);

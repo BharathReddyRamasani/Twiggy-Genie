@@ -44,10 +44,12 @@ const EnvSchema = z.object({
     .transform((v) => v !== 'false' && v !== '0'),
   ORDER_SIMULATOR_INTERVAL_SECONDS: z.coerce.number().int().min(1).max(3600).default(30),
 
-  LLM_PROVIDER: z.enum(['gemini']).default('gemini'),
+  LLM_PROVIDER: z.enum(['gemini', 'groq']).default('gemini'),
   GEMINI_API_KEY: z.string().optional(),
   GEMINI_MODEL: z.string().default('gemini-3.5-flash-lite'),
-  GEMINI_FALLBACK_MODELS: z.string().default('gemini-2.5-flash-lite,gemini-2.5-flash'),
+  GEMINI_FALLBACK_MODELS: z.string().default('gemini-3.5-flash'),
+  GROQ_API_KEY: z.string().optional(),
+  GROQ_MODEL: z.string().default('llama-3.3-70b-versatile'),
   AGENT_MAX_TOOL_STEPS: z.coerce.number().int().min(1).max(15).default(8),
   AGENT_TIMEOUT_MS: z.coerce.number().int().min(5000).max(120000).default(45000),
 

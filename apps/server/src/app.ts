@@ -19,6 +19,8 @@ import {
   type CommerceRepository,
   type PolicyAuditSink,
 } from '@twiggy/domain';
+import { FallbackLlmAdapter } from './agent/fallbackAdapter.js';
+import { GroqLlmAdapter } from './agent/groqAdapter.js';
 import { GeminiLlmAdapter, type LlmAdapter } from './agent/llmAdapter.js';
 import { GenieOrchestrator } from './agent/orchestrator.js';
 import { AuthService } from './auth.js';
@@ -199,9 +201,17 @@ export async function buildServer(
   const fallbackModels = config.env.GEMINI_FALLBACK_MODELS.split(',')
     .map((m) => m.trim())
     .filter(Boolean);
+  const geminiAdapter = new GeminiLlmAdapter(config.env.GEMINI_API_KEY, config.env.GEMINI_MODEL, {
+    fallbackModels,
+  });
+  const groqAdapter = new GroqLlmAdapter(config.env.GROQ_API_KEY, config.env.GROQ_MODEL);
   const llm: LlmAdapter =
     overrides?.llm ??
-    new GeminiLlmAdapter(config.env.GEMINI_API_KEY, config.env.GEMINI_MODEL, { fallbackModels });
+    new FallbackLlmAdapter(
+      config.env.LLM_PROVIDER === 'groq'
+        ? [groqAdapter, geminiAdapter]
+        : [geminiAdapter, groqAdapter]
+    );
   const weatherService = new WeatherService(
     config.env.WEATHER_PROVIDER === 'openweather' && config.env.WEATHER_API_KEY?.trim()
       ? new OpenWeatherProvider(config.env.WEATHER_API_KEY.trim(), config.env.WEATHER_TIMEOUT_MS)
